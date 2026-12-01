@@ -160,27 +160,45 @@ class FreshnessTests(Repo):
         self.assertEqual(chk['changes']['modified'], ['docs/SRS.md'])
         for name in ('spec-index.md', 'spec-drift.md', 'business-invariants.md', 'architecture.md'):
             self.assertIn('.agents/context/' + name, chk['stale_artifacts'])
-        self.assertNotIn('.agents/context/codebase-map.md', chk['stale_artifacts'])
+        self.assertNotIn('.agents/context/conventions.md', chk['stale_artifacts'])
 
     def test_affected_and_selective_restamp(self):
-        code, out = self.cli('affected', '--paths', 'package-lock.json', 'README.txt', '.env')
-        self.assertEqual(out['affected'], {'.agents/context/verification.md': ['package-lock.json']})
-        self.assertEqual(out['unmapped'], ['README.txt'])
+        code, out = self.cli('affected', '--paths', 'package-lock.json', '.env')
+        self.assertEqual(out['affected'], {'.agents/context/codebase-map.md': ['package-lock.json'],
+                                           '.agents/context/verification.md': ['package-lock.json']})
         self.assertEqual(out['excluded'][0]['path'], '.env')
         self.write('package-lock.json', '{"v":2}\n')
-        self.assertEqual(self.cli('stamp', '--artifact', '.agents/context/verification.md')[0], 0)
+        both = ['--artifact', '.agents/context/verification.md', '--artifact', '.agents/context/codebase-map.md']
+        # Stamping is refused when sources changed but the artifact was not regenerated.
+        self.assertEqual(self.cli('stamp', *both)[0], 2)
+        self.write('.agents/context/verification.md', 'refreshed\n')
+        self.assertEqual(self.cli('stamp', *both)[0], 2)  # codebase-map still unchanged
+        self.assertEqual(self.cli('stamp', *both, '--confirm-unchanged')[0], 0)
         self.assertEqual(self.cli('check')[1]['stale_artifacts'], [])
 
     def test_artifact_edits_and_user_ownership(self):
         self.write('.agents/context/risk-map.md', 'hand edited\n')
         self.write('.agents/PROJECT.md', 'user policy edit\n')
         code, chk = self.cli('check')
-        self.assertEqual(chk['stale_artifacts'], ['.agents/context/risk-map.md'])
+        self.assertEqual(chk['stale_artifacts'], ['.agents/context/codebase-map.md', '.agents/context/risk-map.md'])
+        self.assertEqual(chk['artifacts']['.agents/context/codebase-map.md']['reasons'], ['sources_changed'])
         self.assertEqual(chk['artifacts']['.agents/PROJECT.md']['status'], 'fresh')
         self.assertEqual(chk['artifacts']['.agents/PROJECT.md']['reasons'], ['artifact_edited'])
         (self.root / '.agents/context/risk-map.md').unlink()
         self.assertIn('artifact_missing', self.cli('check')[1]['artifacts']['.agents/context/risk-map.md']['reasons'])
         self.assertEqual(self.cli('stamp')[0], 2)  # cannot stamp a missing artifact
+
+    def test_added_specs_modules_and_ci_detected(self):
+        self.write('docs/adr/0001-new.md', '# ADR\n')
+        self.write('services/new.js', 'x\n')
+        self.write('.github/workflows/deploy.yml', 'on: push\n')
+        self.write('adr/0002.md', '# ADR\n')
+        code, chk = self.cli('check')
+        self.assertEqual(code, 1)
+        self.assertEqual(chk['changes']['added'], ['.github/workflows/deploy.yml', 'adr/0002.md',
+                                                   'docs/adr/0001-new.md', 'services/new.js'])
+        for name in ('codebase-map.md', 'spec-index.md', 'verification.md'):
+            self.assertIn('.agents/context/' + name, chk['stale_artifacts'])
 
     def test_stale_manifest_hash(self):
         mp = self.root / ctx.MANIFEST
@@ -280,6 +298,105 @@ class PathSafetyTests(Repo):
         self.assertRaises(ctx.Invalid, ctx.collect, self.root, ['src/ext'])
 
 
+class ReviewRegressionTests(Repo):
+    def test_custom_manifest_not_its_own_source(self):
+        self.write('AGENTS.md')
+        self.assertEqual(self.cli('init', '--manifest', 'context.json')[0], 0)
+        m = json.loads((self.root / 'context.json').read_text(encoding='utf-8'))
+        for name in m['artifacts']:
+            self.write(name)
+        self.assertEqual(self.cli('stamp', '--manifest', 'context.json')[0], 0)
+        self.assertEqual(self.cli('check', '--manifest', 'context.json')[0], 0)
+
+    def test_manifest_path_must_be_safe(self):
+        self.assertEqual(self.cli('validate', '--manifest', str(self.root / 'm.json'))[0], 2)
+        self.assertEqual(self.cli('validate', '--manifest', '../m.json')[0], 2)
+        (self.root / '.agents').mkdir()
+        real = Path.is_symlink
+        with mock.patch.object(Path, 'is_symlink', lambda p: p.name == '.agents' or real(p)):
+            self.assertEqual(self.cli('init')[0], 2)
+        self.assertFalse((self.root / ctx.MANIFEST).exists())
+
+    def test_atomic_write_keeps_existing_tmp_sibling(self):
+        target = self.write('m.json', '{}')
+        sibling = self.write('m.json.tmp', 'precious\n')
+        ctx.write_atomic(target, {'a': 1})
+        self.assertEqual(sibling.read_text(encoding='utf-8'), 'precious\n')
+        self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'a': 1})
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['m.json', 'm.json.tmp'])
+
+    def test_noncanonical_root_path_is_json_error(self):
+        code, out = self.cli('fingerprint', '--paths', './')
+        self.assertEqual((code, out['ok']), (2, False))
+
+    def test_requirements_txt_is_manifest_not_spec(self):
+        self.write('src/main.py')
+        self.write('requirements.txt', 'flask\n')
+        _, found = self.cli('discover')
+        self.assertEqual(found['mode_signal']['value'], 'brownfield')
+        self.assertEqual(found['categories']['specs'], [])
+        self.assertEqual(found['categories']['manifests'], ['requirements.txt'])
+
+    def test_literal_paths_with_glob_characters(self):
+        self.write('app/[id]/page.tsx')
+        self.write('ctx.md')
+        m = {'version': 1, 'mode': 'brownfield',
+             'artifacts': {'ctx.md': {'owner': 'generated', 'inputs': ['app'], 'fingerprint': None}}}
+        (self.root / 'm.json').write_text(json.dumps(m), encoding='utf-8')
+        self.assertEqual(self.cli('stamp', '--manifest', 'm.json')[0], 0)
+        code, out = self.cli('affected', '--manifest', 'm.json', '--paths', 'app/[id]/page.tsx')
+        self.assertEqual((code, out['affected']), (0, {'ctx.md': ['app/[id]/page.tsx']}))
+        self.assertEqual(self.cli('check', '--manifest', 'm.json')[0], 0)
+
+    def test_junction_detected_by_reparse_tag(self):
+        self.write('src/a.py')
+        (self.root / 'src/j').mkdir()
+        self.write('src/j/x.py')
+        real = os.lstat
+
+        class Fake:
+            def __init__(self, st):
+                self.st = st
+                self.st_reparse_tag = ctx.IO_REPARSE_TAG_MOUNT_POINT
+
+            def __getattr__(self, name):
+                return getattr(self.st, name)
+
+        with mock.patch.object(ctx.os, 'lstat', lambda p, *a, **k: Fake(real(p)) if Path(p).name == 'j' else real(p)):
+            files, rejected = ctx.collect(self.root, ['src'])
+        self.assertEqual(sorted(files), ['src/a.py'])
+        self.assertEqual(rejected, [{'path': 'src/j', 'reason': 'junction not followed'}])
+
+    def test_new_link_inside_inputs_marks_stale(self):
+        self.write('src/a.py')
+        self.write('ctx.md')
+        m = {'version': 1, 'mode': 'brownfield',
+             'artifacts': {'ctx.md': {'owner': 'generated', 'inputs': ['src'], 'fingerprint': None}}}
+        (self.root / 'm.json').write_text(json.dumps(m), encoding='utf-8')
+        self.assertEqual(self.cli('stamp', '--manifest', 'm.json')[0], 0)
+        self.write('src/link')
+        real = Path.is_symlink
+        with mock.patch.object(Path, 'is_symlink', lambda p: p.name == 'link' or real(p)):
+            code, chk = self.cli('check', '--manifest', 'm.json')
+        self.assertEqual(code, 1)
+        self.assertIn('rejected_entries', chk['artifacts']['ctx.md']['reasons'])
+
+    def test_failed_git_status_is_not_clean(self):
+        with mock.patch.object(ctx, 'git', lambda root, *a: None if a[0] == 'status' else ('/x' if a[0] == 'rev-parse' else None)):
+            self.assertRaises(ctx.Invalid, ctx.repository, self.root)
+
+    def test_handoff_without_git_identity_is_not_current(self):
+        self.write('src/a.py')
+        with mock.patch.object(ctx, 'git', lambda *a: None):
+            h = {'version': 1, 'run_id': 'r', 'task': 't', 'next_action': 'n', 'fingerprint': ctx.fingerprint(self.root, ['src'])}
+            p = self.write('h.json', json.dumps(h))
+            code, out = self.cli('handoff-check', '--handoff', str(p))
+            self.assertEqual((code, out['reasons']), (1, ['identity_unverified']))
+            for bad in ({'verification': None}, {'fingerprint': {**h['fingerprint'], 'repository': []}}):
+                p.write_text(json.dumps({**h, **bad}), encoding='utf-8')
+                self.assertEqual(self.cli('handoff-check', '--handoff', str(p))[0], 2, bad)
+
+
 @unittest.skipUnless(HAS_GIT, 'git not installed')
 class GitTests(Repo):
     def setUp(self):
@@ -334,6 +451,37 @@ class GitTests(Repo):
         self.assertEqual(code, 1)
         self.assertEqual(out['reasons'], ['worktree_changed', 'scoped_sources_changed'])
         self.assertTrue(out['revalidate'])
+
+    def test_staged_only_change_detected(self):
+        self.write('src/a.py', 'a = 2\n')
+        self.git('add', 'src/a.py')
+        self.write('src/a.py', 'a = 3\n')
+        before = ctx.fingerprint(self.root, [])
+        self.write('src/a.py', 'a = 4\n')
+        self.git('add', 'src/a.py')
+        self.write('src/a.py', 'a = 3\n')  # same disk bytes and MM status, different index
+        after = ctx.fingerprint(self.root, [])
+        self.assertNotEqual(before['repository']['worktree']['sha256'], after['repository']['worktree']['sha256'])
+
+    def test_unborn_repository_fingerprint(self):
+        other = self.root / 'unborn'
+        other.mkdir()
+        subprocess.run(['git', 'init', '-q', str(other)], check=True)
+        (other / 'a.txt').write_text('a', encoding='utf-8')
+        subprocess.run(['git', '-C', str(other), 'add', 'a.txt'], check=True)
+        repo = ctx.fingerprint(other, [])['repository']
+        self.assertEqual((repo['head'], repo['root_commits']), (None, []))
+        self.assertIn('index', repo['worktree']['entries'][0])
+
+    def test_evidence_log_hash_checked(self):
+        log = self.write('.agent-runs/r1/pytest.log', 'exit 0\n')
+        path = self.handoff(verification=[{'command': 'pytest', 'status': 'pass', 'evidence': '.agent-runs/r1/pytest.log',
+                                           'evidence_sha256': ctx.hash_file(log)}])
+        self.assertEqual(self.cli('handoff-check', '--handoff', str(path))[0], 0)
+        log.write_text('', encoding='utf-8')
+        self.assertEqual(self.cli('handoff-check', '--handoff', str(path))[1]['reasons'], ['evidence_changed'])
+        log.unlink()
+        self.assertEqual(self.cli('handoff-check', '--handoff', str(path))[1]['reasons'], ['evidence_missing'])
 
     def test_handoff_detects_new_commit_and_context_change(self):
         self.write(ctx.MANIFEST, '{}\n')

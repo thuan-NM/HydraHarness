@@ -16,9 +16,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path, PurePosixPath
 
 VERSION = 1
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # Windows junction; Path.is_junction needs 3.12
 MANIFEST = '.agents/context/manifest.json'
 CONTEXT_DIR = '.agents/context'
 OWNERS = ('generated', 'user')
@@ -140,11 +142,9 @@ def check_rel(name, allow_glob=False, allow_root=False):
             return name
         raise Invalid('repository root is not allowed here')
     p = PurePosixPath(name)
-    if p.is_absolute() or ':' in p.parts[0] or '..' in p.parts or '.' in p.parts or p.as_posix() != name:
+    if not p.parts or p.is_absolute() or ':' in p.parts[0] or '..' in p.parts or '.' in p.parts or p.as_posix() != name:
         raise Invalid(f'unsafe or noncanonical path: {name}')
-    if not allow_glob and any(c in name for c in '*?['):
-        raise Invalid(f'glob not allowed here: {name}')
-    if '[' in name:
+    if allow_glob and '[' in name:
         raise Invalid(f'only * ? ** globs are supported: {name}')
     return name
 
@@ -153,9 +153,9 @@ def unsafe_entry(path, root):
     """Return a reason if a filesystem entry is a link, junction or escapes root."""
     if path.is_symlink():
         return 'symlink not followed'
-    if hasattr(path, 'is_junction') and path.is_junction():
-        return 'junction not followed'
     try:
+        if getattr(os.lstat(path), 'st_reparse_tag', 0) == IO_REPARSE_TAG_MOUNT_POINT:
+            return 'junction not followed'
         if not path.resolve().is_relative_to(root):
             return 'path escapes repository root'
     except OSError as exc:
@@ -317,10 +317,21 @@ def repository(root):
     top = Path(top.strip()).resolve()
     head = git(root, 'rev-parse', '--verify', '-q', 'HEAD')
     head = head.strip() if head else None
-    roots = sorted(git(root, 'rev-list', '--max-parents=0', 'HEAD').split()) if head else []
+    roots = sorted((git(root, 'rev-list', '--max-parents=0', 'HEAD') or '').split()) if head else []
     branch = git(root, 'symbolic-ref', '-q', '--short', 'HEAD')
+    staged = {}
+    raw = git(root, 'diff', '--cached', '--raw', '-z', '--no-renames', '--full-index')
+    if raw is None:
+        raise Invalid('git diff --cached failed; index state unknown')
+    toks = raw.split('\x00')
+    for meta, path in zip(toks[0::2], toks[1::2]):
+        if meta.startswith(':'):
+            staged[path] = meta.split()[3]
     entries = []
-    for e in parse_status(git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all') or ''):
+    status = git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+    if status is None:
+        raise Invalid('git status failed; worktree state unknown')
+    for e in parse_status(status):
         reason = excluded(e['path'])
         if reason and reason != 'possible secret' and reason != 'context artifact directory':
             continue  # runtime/dependency noise, e.g. .agent-runs
@@ -333,6 +344,8 @@ def repository(root):
             e['sha256'], e['note'] = None, 'not a regular in-repository file; content not read'
         else:
             e['sha256'] = hash_file(path)
+        if e['path'] in staged:
+            e['index'] = staged[e['path']]
         entries.append(e)
     entries.sort(key=lambda x: (x['path'], x['status']))
     return {'vcs': 'git', 'root_commits': roots, 'head': head,
@@ -371,8 +384,9 @@ def discover(root):
             cats['ci'].append(rel)
         if rel.startswith('.cursor/rules/'):
             cats['instructions'].append(rel)
-        is_spec = (name.lower().endswith(('.md', '.rst', '.adoc', '.txt'))
-                   and (any(p.lower() in SPEC_DIRS for p in parts[:-1]) or SPEC_NAME.search(PurePosixPath(name).stem)))
+        low = name.lower()
+        is_spec = ((low.endswith(('.md', '.rst', '.adoc', '.txt')) and any(p.lower() in SPEC_DIRS for p in parts[:-1]))
+                   or (low.endswith(('.md', '.rst', '.adoc')) and SPEC_NAME.search(PurePosixPath(name).stem)))
         if is_spec and not rel.startswith('.agents/'):
             cats['specs'].append(rel)
         harness = parts[0] in HARNESS or rel in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')
@@ -397,8 +411,14 @@ def discover(root):
 # ---------------------------------------------------------------- manifest
 
 def manifest_path(root, name):
-    p = Path(name)
-    return p if p.is_absolute() else root / p
+    """Manifest must be a repository-relative path reached without links."""
+    check_rel(name)
+    resolve_base(root, name)
+    return root / name
+
+
+def manifest_rel(root, mpath):
+    return mpath.relative_to(root).as_posix()
 
 
 def load_json(path):
@@ -462,8 +482,14 @@ def init(root, out, mode):
     cats = found['categories']
     artifacts = {}
     for name, (owner, keys) in ARTIFACTS.items():
-        inputs = sorted({x for k in keys for x in cats[k]})
-        artifacts[name] = {'owner': owner, 'inputs': inputs or ['.'], 'fingerprint': None}
+        inputs = {x for k in keys for x in cats[k]}
+        if 'specs' in keys:
+            inputs |= SPEC_DIRS  # anchors: specs added later still mark spec artifacts stale
+        if 'ci' in keys:
+            inputs |= CI_FILES | {d.rstrip('/') for d in CI_DIRS}
+        if name.endswith('codebase-map.md') or not inputs:
+            inputs = {'.'}  # whole-repository coverage: no added file goes unnoticed
+        artifacts[name] = {'owner': owner, 'inputs': sorted(inputs), 'fingerprint': None}
     m = {'version': VERSION, 'mode': mode or 'unknown', 'artifacts': artifacts}
     validate_manifest(m)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -478,14 +504,19 @@ def init(root, out, mode):
 
 
 def write_atomic(path, data):
-    tmp = path.with_name(path.name + '.tmp')
-    with tmp.open('w', encoding='utf-8') as f:
-        json.dump(data, f, indent=2, sort_keys=True)
-        f.write('\n')
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write('\n')
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
 
 
-def stamp(root, mpath, selected):
+def stamp(root, mpath, selected, confirm_unchanged=False):
     m = validate_manifest(load_json(mpath))
     names = selected or sorted(m['artifacts'])
     unknown = [n for n in names if n not in m['artifacts']]
@@ -499,9 +530,14 @@ def stamp(root, mpath, selected):
         if f is None:
             raise Invalid(f'{name}: artifact file missing; generate it before stamping')
         sources, rejected = collect(root, a['inputs'])
+        sources.pop(manifest_rel(root, mpath), None)
         if rejected:
             raise Invalid(f'{name}: inputs contain rejected entries {rejected}')
-        a['fingerprint'] = {'artifact': hash_file(f), 'sources': sources}
+        fp, art = a['fingerprint'], hash_file(f)
+        if fp and fp['sources'] != sources and fp['artifact'] == art and not confirm_unchanged:
+            raise Invalid(f'{name}: sources changed but artifact is unchanged; refresh it, or pass '
+                          '--confirm-unchanged after verifying the content is still correct')
+        a['fingerprint'] = {'artifact': art, 'sources': sources}
     validate_manifest(m)
     write_atomic(mpath, m)
     return {'ok': True, 'stamped': names}
@@ -511,6 +547,7 @@ def check(root, mpath):
     m = validate_manifest(load_json(mpath))
     all_inputs = sorted({p for a in m['artifacts'].values() for p in a['inputs']})
     files, rejected = collect(root, all_inputs)
+    files.pop(manifest_rel(root, mpath), None)
     report = {}
     union = {k: set() for k in ('modified', 'added', 'deleted', 'renamed')}
     for name, a in sorted(m['artifacts'].items()):
@@ -529,6 +566,8 @@ def check(root, mpath):
                 reasons.append('artifact_missing')
             elif hash_file(f) != fp['artifact']:
                 reasons.append('artifact_edited')
+        if any(any(matches(r['path'], p) for p in a['inputs']) for r in rejected):
+            reasons.append('rejected_entries')
         if f is None and 'artifact_missing' not in reasons:
             reasons.append('artifact_missing')
         stale = [r for r in reasons if not (r == 'artifact_edited' and a['owner'] == 'user')]
@@ -584,16 +623,24 @@ def validate_handoff(h):
     fp = h.get('fingerprint')
     if not isinstance(fp, dict) or not {'repository', 'paths', 'files', 'context_manifest', 'fingerprint_id'} <= set(fp):
         raise Invalid('handoff fingerprint must come from `context.py fingerprint`')
-    if not isinstance(fp['paths'], list):
-        raise Invalid('fingerprint paths must be a list')
+    if not (isinstance(fp['paths'], list) and isinstance(fp['repository'], dict) and isinstance(fp['files'], dict)
+            and all(isinstance(v, str) for v in fp['files'].values())
+            and (fp['context_manifest'] is None or isinstance(fp['context_manifest'], str))):
+        raise Invalid('fingerprint fields have invalid types')
     for p in fp['paths']:
         check_rel(p, allow_glob=True, allow_root=True)
     body = {k: v for k, v in fp.items() if k != 'fingerprint_id'}
     if digest(canonical(body)) != fp['fingerprint_id']:
-        raise Invalid('fingerprint_id does not match recorded fingerprint (edited or corrupted)')
+        raise Invalid('fingerprint_id does not match recorded fingerprint (edited or corrupted; checksum, not signature)')
+    if not isinstance(h.get('verification', []), list):
+        raise Invalid('verification must be a list')
     for item in h.get('verification', []):
         if not isinstance(item, dict) or item.get('status') not in VERIFY_STATUS:
             raise Invalid(f'verification status must be one of {VERIFY_STATUS}')
+        if item.get('evidence_sha256') is not None:
+            if not isinstance(item.get('evidence'), str) or not re.fullmatch(r'[0-9a-f]{64}', str(item['evidence_sha256'])):
+                raise Invalid('evidence_sha256 needs a 64-hex hash and an evidence path')
+            check_rel(item['evidence'])
     secrets = find_secrets(h)
     if secrets:
         raise Invalid(f'handoff appears to contain credentials at {secrets}; remove them')
@@ -608,6 +655,8 @@ def handoff_check(root, hpath):
     if ro.get('vcs') != rn.get('vcs') or (ro.get('root_commits') and ro.get('root_commits') != rn.get('root_commits')):
         raise Incompatible('handoff was recorded in a different repository')
     reasons = []
+    if not ro.get('root_commits') or not rn.get('root_commits'):
+        reasons.append('identity_unverified')  # no git or no commits: repository identity cannot be proven
     if ro.get('head') != rn.get('head'):
         reasons.append('head_changed')
     if (ro.get('worktree') or {}).get('sha256') != (rn.get('worktree') or {}).get('sha256'):
@@ -617,6 +666,16 @@ def handoff_check(root, hpath):
         reasons.append('scoped_sources_changed')
     if old.get('context_manifest') != new['context_manifest']:
         reasons.append('context_changed')
+    if new['rejected'] or old.get('rejected'):
+        reasons.append('rejected_entries')  # links inside scope: coverage incomplete
+    for item in h.get('verification', []):
+        if item.get('evidence_sha256') is None:
+            continue
+        ev = resolve_base(root, item['evidence'])
+        if ev is None or not ev.is_file():
+            reasons.append('evidence_missing')
+        elif hash_file(ev) != item['evidence_sha256']:
+            reasons.append('evidence_changed')
     claims = [v for v in h.get('verification', []) if v.get('status') == 'pass']
     return {'ok': True, 'current': not reasons, 'reasons': reasons, 'changes': changes,
             'head': {'recorded': ro.get('head'), 'current': rn.get('head')},
@@ -651,6 +710,8 @@ def main(argv=None):
             p.add_argument('--mode', choices=MODES)
         if name == 'stamp':
             p.add_argument('--artifact', action='append', default=[])
+            p.add_argument('--confirm-unchanged', action='store_true',
+                           help='allow stamping artifacts whose content did not change although sources did')
         if name == 'affected':
             p.add_argument('--paths', nargs='+', required=True)
         if name == 'handoff-check':
@@ -675,7 +736,7 @@ def main(argv=None):
             validate_manifest(load_json(manifest_path(root, a.manifest)))
             result = {'ok': True}
         elif a.cmd == 'stamp':
-            result = stamp(root, manifest_path(root, a.manifest), a.artifact)
+            result = stamp(root, manifest_path(root, a.manifest), a.artifact, a.confirm_unchanged)
         elif a.cmd == 'check':
             result = check(root, manifest_path(root, a.manifest))
             code = 0 if result['fresh'] else 1
@@ -686,7 +747,7 @@ def main(argv=None):
             code = 0 if result['current'] else 1
     except Incompatible as exc:
         result, code = {'ok': False, 'error': str(exc), 'incompatible': True}, 3
-    except (Invalid, OSError) as exc:
+    except (Invalid, OSError, TypeError, AttributeError, KeyError, IndexError) as exc:
         result, code = {'ok': False, 'error': str(exc), 'full_sync_required': True}, 2
     print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
     return code
