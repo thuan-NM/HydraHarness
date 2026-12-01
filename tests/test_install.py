@@ -1,6 +1,7 @@
 """Installer compatibility tests. Run from the kit root:
 python -B -m unittest discover -s tests -v
 """
+import re
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,31 @@ class InstallerTests(unittest.TestCase):
         r = subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', '.agents/scripts', '-p', 'test_context.py'],
                            cwd=self.target, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
+
+class BrandingTests(unittest.TestCase):
+    LEGACY = re.compile(r'hydra[\s_-]*harness', re.I)
+
+    def test_installed_copy_has_no_legacy_branding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'project'
+            r = install(target, '--apply')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('Lardva', r.stdout)
+            hits = [str(p) for p in target.rglob('*') if p.is_file()
+                    and self.LEGACY.search(p.read_text(encoding='utf-8', errors='replace'))]
+            self.assertEqual(hits, [])
+            self.assertIn('Lardva', (target / 'AGENTS.md').read_text(encoding='utf-8').splitlines()[0])
+
+    def test_legacy_name_only_in_historical_records(self):
+        # CHANGELOG.md (history) and README.md (pre-rename clone URL) may name it intentionally.
+        for p in [KIT / 'install.py', KIT / 'CONTRIBUTING.md', KIT / 'SECURITY.md', *KIT.glob('.github/**/*.*')]:
+            self.assertNotRegex(p.read_text(encoding='utf-8'), self.LEGACY, p)
+
+    def test_readme_brand_story_is_exact(self):
+        readme = (KIT / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('## The story behind Lardva\n\nLardva is a blend of *Lard* and *Larva*, inspired by two '
+                      'affectionate nicknames. A little piece of our story, built into something bigger.\n', readme)
 
 
 if __name__ == '__main__':
