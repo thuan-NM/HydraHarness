@@ -66,7 +66,7 @@ class Repo(unittest.TestCase):
         m = json.loads((self.root / ctx.MANIFEST).read_text(encoding='utf-8'))
         for name in m['artifacts']:
             self.write(name, f'# {name}\nVERIFIED: example\n')
-        return self.cli('stamp')
+        return self.cli('stamp', '--all')
 
     def git(self, *args):
         subprocess.run(['git', '-C', str(self.root), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
@@ -186,7 +186,8 @@ class FreshnessTests(Repo):
         self.assertEqual(chk['artifacts']['.agents/PROJECT.md']['reasons'], ['artifact_edited'])
         (self.root / '.agents/context/risk-map.md').unlink()
         self.assertIn('artifact_missing', self.cli('check')[1]['artifacts']['.agents/context/risk-map.md']['reasons'])
-        self.assertEqual(self.cli('stamp')[0], 2)  # cannot stamp a missing artifact
+        self.assertEqual(self.cli('stamp', '--all')[0], 2)  # cannot stamp a missing artifact
+        self.assertEqual(self.cli('stamp')[0], 2)  # bare stamp needs explicit scope
 
     def test_added_specs_modules_and_ci_detected(self):
         self.write('docs/adr/0001-new.md', '# ADR\n')
@@ -199,6 +200,9 @@ class FreshnessTests(Repo):
                                                    'docs/adr/0001-new.md', 'services/new.js'])
         for name in ('codebase-map.md', 'spec-index.md', 'verification.md'):
             self.assertIn('.agents/context/' + name, chk['stale_artifacts'])
+        self.assertEqual(chk['unowned_additions'], ['services/new.js'])
+        out = self.cli('affected', '--paths', 'services/new.js', 'SRS.txt')[1]
+        self.assertEqual(out['unmapped'], ['SRS.txt', 'services/new.js'])
 
     def test_stale_manifest_hash(self):
         mp = self.root / ctx.MANIFEST
@@ -247,12 +251,12 @@ class ManifestValidationTests(Repo):
     def test_stamp_requires_inputs(self):
         self.good['artifacts']['ctx.md']['inputs'] = []
         (self.root / 'm.json').write_text(json.dumps(self.good), encoding='utf-8')
-        self.assertEqual(self.cli('stamp', '--manifest', 'm.json')[0], 2)
+        self.assertEqual(self.cli('stamp', '--all', '--manifest', 'm.json')[0], 2)
 
 
 class PathSafetyTests(Repo):
     def test_unsafe_paths_rejected(self):
-        for bad in ('', '/etc/passwd', '../x', 'a/../b', 'a\\b', './a', 'a//b', 'C:/x', 'a/[ab]'):
+        for bad in ('', '/etc/passwd', '../x', 'a/../b', 'a\\b', './a', 'a//b', 'C:/x'):
             self.assertRaises(ctx.Invalid, ctx.check_rel, bad, True, False)
         self.assertRaises(ctx.Invalid, ctx.collect, self.root, ['.env'])
         self.assertRaises(ctx.Invalid, ctx.collect, self.root, ['node_modules'])
@@ -305,7 +309,7 @@ class ReviewRegressionTests(Repo):
         m = json.loads((self.root / 'context.json').read_text(encoding='utf-8'))
         for name in m['artifacts']:
             self.write(name)
-        self.assertEqual(self.cli('stamp', '--manifest', 'context.json')[0], 0)
+        self.assertEqual(self.cli('stamp', '--all', '--manifest', 'context.json')[0], 0)
         self.assertEqual(self.cli('check', '--manifest', 'context.json')[0], 0)
 
     def test_manifest_path_must_be_safe(self):
@@ -336,6 +340,10 @@ class ReviewRegressionTests(Repo):
         self.assertEqual(found['mode_signal']['value'], 'brownfield')
         self.assertEqual(found['categories']['specs'], [])
         self.assertEqual(found['categories']['manifests'], ['requirements.txt'])
+        self.write('docs/requirements-dev.txt', 'pytest\n')
+        self.write('SRS.txt', 'FR-1\n')
+        _, found = self.cli('discover')
+        self.assertEqual(found['categories']['specs'], ['SRS.txt'])
 
     def test_literal_paths_with_glob_characters(self):
         self.write('app/[id]/page.tsx')
@@ -343,7 +351,8 @@ class ReviewRegressionTests(Repo):
         m = {'version': 1, 'mode': 'brownfield',
              'artifacts': {'ctx.md': {'owner': 'generated', 'inputs': ['app'], 'fingerprint': None}}}
         (self.root / 'm.json').write_text(json.dumps(m), encoding='utf-8')
-        self.assertEqual(self.cli('stamp', '--manifest', 'm.json')[0], 0)
+        self.assertEqual(self.cli('stamp', '--all', '--manifest', 'm.json')[0], 0)
+        self.assertEqual(self.cli('fingerprint', '--paths', 'app/[id]/page.tsx')[1]['files'].keys() >= {'app/[id]/page.tsx'}, True)
         code, out = self.cli('affected', '--manifest', 'm.json', '--paths', 'app/[id]/page.tsx')
         self.assertEqual((code, out['affected']), (0, {'ctx.md': ['app/[id]/page.tsx']}))
         self.assertEqual(self.cli('check', '--manifest', 'm.json')[0], 0)
@@ -373,13 +382,31 @@ class ReviewRegressionTests(Repo):
         m = {'version': 1, 'mode': 'brownfield',
              'artifacts': {'ctx.md': {'owner': 'generated', 'inputs': ['src'], 'fingerprint': None}}}
         (self.root / 'm.json').write_text(json.dumps(m), encoding='utf-8')
-        self.assertEqual(self.cli('stamp', '--manifest', 'm.json')[0], 0)
+        self.assertEqual(self.cli('stamp', '--all', '--manifest', 'm.json')[0], 0)
         self.write('src/link')
         real = Path.is_symlink
         with mock.patch.object(Path, 'is_symlink', lambda p: p.name == 'link' or real(p)):
             code, chk = self.cli('check', '--manifest', 'm.json')
         self.assertEqual(code, 1)
         self.assertIn('rejected_entries', chk['artifacts']['ctx.md']['reasons'])
+
+    def test_rejected_directory_under_glob_scope(self):
+        self.write('src/a.py')
+        (self.root / 'src/linkdir').mkdir()
+        real = Path.is_symlink
+        with mock.patch.object(Path, 'is_symlink', lambda p: p.name == 'linkdir' or real(p)):
+            files, rejected = ctx.collect(self.root, ['src/**/*.py'])
+        self.assertEqual((sorted(files), rejected), (['src/a.py'], [{'path': 'src/linkdir', 'reason': 'symlink not followed'}]))
+
+    def test_custom_manifest_case_alias(self):
+        if os.path.normcase('A') != 'a':
+            self.skipTest('case-sensitive filesystem')
+        self.write('AGENTS.md')
+        self.assertEqual(self.cli('init', '--manifest', 'Context.json')[0], 0)
+        for name in json.loads((self.root / 'Context.json').read_text(encoding='utf-8'))['artifacts']:
+            self.write(name)
+        self.assertEqual(self.cli('stamp', '--all', '--manifest', 'Context.json')[0], 0)
+        self.assertEqual(self.cli('check', '--manifest', 'context.json')[0], 0)
 
     def test_failed_git_status_is_not_clean(self):
         with mock.patch.object(ctx, 'git', lambda root, *a: None if a[0] == 'status' else ('/x' if a[0] == 'rev-parse' else None)):
@@ -462,6 +489,15 @@ class GitTests(Repo):
         self.write('src/a.py', 'a = 3\n')  # same disk bytes and MM status, different index
         after = ctx.fingerprint(self.root, [])
         self.assertNotEqual(before['repository']['worktree']['sha256'], after['repository']['worktree']['sha256'])
+        self.git('update-index', '--chmod=+x', 'src/a.py')  # index-only mode change
+        mode = ctx.fingerprint(self.root, [])
+        self.assertNotEqual(after['repository']['worktree']['sha256'], mode['repository']['worktree']['sha256'])
+
+    def test_staged_secret_has_no_blob_id(self):
+        self.write('.env', 'TOKEN=1\n')
+        self.git('add', '-f', '.env')
+        entry = next(e for e in ctx.fingerprint(self.root, [])['repository']['worktree']['entries'] if e['path'] == '.env')
+        self.assertEqual((entry['sha256'], entry['index']), (None, 'staged'))
 
     def test_unborn_repository_fingerprint(self):
         other = self.root / 'unborn'

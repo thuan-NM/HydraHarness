@@ -27,7 +27,7 @@ Read-only toward specifications and implementation. Output goes to `.agents/cont
 3. Compare intended vs observed; gather test evidence; classify.
 4. For each non-IMPLEMENTED item write an actionable finding: ID, classification, affected requirements, spec reference, source references, test evidence, risk (high/medium/low with reason), recommended next action (new task, amend spec via ADR with approval, accept deviation, add characterization test) and decision owner.
 5. High-risk DEVIATES/MISSING findings in L2 areas get independent cross-provider evidence review through `agent-orchestrator` when authorized; findings use `findings.schema.json` citations validated by `evidence.py`.
-6. Write `spec-drift.md` as a table plus summary counts, then `context.py stamp --root . --artifact .agents/context/spec-drift.md`.
+6. Write `spec-drift.md` as a table plus summary counts, then `context.py stamp --root . --artifact .agents/context/spec-drift.md` (add `--confirm-unchanged` only when the verified result is byte-identical to the previous report).
 
 ## Report
 Counts per classification, high-risk drift, decisions required, evidence gaps and commands actually run. Stop; implementation follows only through an approved task.

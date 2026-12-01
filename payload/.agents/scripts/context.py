@@ -144,8 +144,6 @@ def check_rel(name, allow_glob=False, allow_root=False):
     p = PurePosixPath(name)
     if not p.parts or p.is_absolute() or ':' in p.parts[0] or '..' in p.parts or '.' in p.parts or p.as_posix() != name:
         raise Invalid(f'unsafe or noncanonical path: {name}')
-    if allow_glob and '[' in name:
-        raise Invalid(f'only * ? ** globs are supported: {name}')
     return name
 
 
@@ -194,6 +192,12 @@ def matches(rel, pattern, _cache={}):
     rx = _cache.get(pattern) or _cache.setdefault(pattern, pattern_regex(pattern))
     parts = rel.split('/')
     return any(rx.fullmatch('/'.join(parts[:i])) for i in range(len(parts), 0, -1))
+
+
+def blocks(rel, pattern):
+    """True when a rejected entry matches pattern or could hide matching descendants."""
+    base = literal_base(pattern)
+    return matches(rel, pattern) or not base or rel == base or rel.startswith(base + '/')
 
 
 def resolve_base(root, base):
@@ -257,7 +261,7 @@ def collect(root, patterns):
                 else:
                     files[rel] = hash_file(path)
     selected = {k: v for k, v in files.items() if any(matches(k, p) for p in patterns)}
-    bad = {k: v for k, v in rejected.items() if any(matches(k, p) for p in patterns)}
+    bad = {k: v for k, v in rejected.items() if any(blocks(k, p) for p in patterns)}
     return dict(sorted(selected.items())), [{'path': k, 'reason': v} for k, v in sorted(bad.items())]
 
 
@@ -326,7 +330,8 @@ def repository(root):
     toks = raw.split('\x00')
     for meta, path in zip(toks[0::2], toks[1::2]):
         if meta.startswith(':'):
-            staged[path] = meta.split()[3]
+            f = meta.split()
+            staged[path] = f'{f[1]} {f[3]}'  # staged mode and blob id
     entries = []
     status = git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
     if status is None:
@@ -345,7 +350,7 @@ def repository(root):
         else:
             e['sha256'] = hash_file(path)
         if e['path'] in staged:
-            e['index'] = staged[e['path']]
+            e['index'] = 'staged' if reason == 'possible secret' else staged[e['path']]
         entries.append(e)
     entries.sort(key=lambda x: (x['path'], x['status']))
     return {'vcs': 'git', 'root_commits': roots, 'head': head,
@@ -356,8 +361,8 @@ def repository(root):
 
 def fingerprint(root, paths):
     files, rejected = collect(root, paths) if paths else ({}, [])
-    mp = root / MANIFEST
-    ctx_hash = hash_file(mp) if mp.is_file() and not unsafe_entry(mp, root) else None
+    mp = resolve_base(root, MANIFEST)  # rejects links in any component
+    ctx_hash = hash_file(mp) if mp is not None and mp.is_file() else None
     body = {'version': VERSION, 'repository': repository(root), 'paths': sorted(set(paths)),
             'files': files, 'rejected': rejected, 'context_manifest': ctx_hash}
     return {**body, 'fingerprint_id': digest(canonical(body))}
@@ -385,8 +390,9 @@ def discover(root):
         if rel.startswith('.cursor/rules/'):
             cats['instructions'].append(rel)
         low = name.lower()
-        is_spec = ((low.endswith(('.md', '.rst', '.adoc', '.txt')) and any(p.lower() in SPEC_DIRS for p in parts[:-1]))
-                   or (low.endswith(('.md', '.rst', '.adoc')) and SPEC_NAME.search(PurePosixPath(name).stem)))
+        pip = low.startswith('requirements') and low.endswith('.txt')  # dependency manifest, not a spec
+        is_spec = not pip and low.endswith(('.md', '.rst', '.adoc', '.txt')) and (
+            any(p.lower() in SPEC_DIRS for p in parts[:-1]) or SPEC_NAME.search(PurePosixPath(name).stem))
         if is_spec and not rel.startswith('.agents/'):
             cats['specs'].append(rel)
         harness = parts[0] in HARNESS or rel in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')
@@ -417,8 +423,11 @@ def manifest_path(root, name):
     return root / name
 
 
-def manifest_rel(root, mpath):
-    return mpath.relative_to(root).as_posix()
+def drop_manifest(files, root, mpath):
+    """Remove the active manifest from sources, matching case-insensitively where the OS does."""
+    own = os.path.normcase(mpath.relative_to(root).as_posix())
+    for k in [k for k in files if os.path.normcase(k) == own]:
+        del files[k]
 
 
 def load_json(path):
@@ -516,8 +525,10 @@ def write_atomic(path, data):
         raise
 
 
-def stamp(root, mpath, selected, confirm_unchanged=False):
+def stamp(root, mpath, selected, confirm_unchanged=False, all_artifacts=False):
     m = validate_manifest(load_json(mpath))
+    if bool(selected) == bool(all_artifacts):
+        raise Invalid('name artifacts with --artifact, or pass --all to attest every artifact')
     names = selected or sorted(m['artifacts'])
     unknown = [n for n in names if n not in m['artifacts']]
     if unknown:
@@ -530,7 +541,7 @@ def stamp(root, mpath, selected, confirm_unchanged=False):
         if f is None:
             raise Invalid(f'{name}: artifact file missing; generate it before stamping')
         sources, rejected = collect(root, a['inputs'])
-        sources.pop(manifest_rel(root, mpath), None)
+        drop_manifest(sources, root, mpath)
         if rejected:
             raise Invalid(f'{name}: inputs contain rejected entries {rejected}')
         fp, art = a['fingerprint'], hash_file(f)
@@ -547,7 +558,7 @@ def check(root, mpath):
     m = validate_manifest(load_json(mpath))
     all_inputs = sorted({p for a in m['artifacts'].values() for p in a['inputs']})
     files, rejected = collect(root, all_inputs)
-    files.pop(manifest_rel(root, mpath), None)
+    drop_manifest(files, root, mpath)
     report = {}
     union = {k: set() for k in ('modified', 'added', 'deleted', 'renamed')}
     for name, a in sorted(m['artifacts'].items()):
@@ -566,7 +577,7 @@ def check(root, mpath):
                 reasons.append('artifact_missing')
             elif hash_file(f) != fp['artifact']:
                 reasons.append('artifact_edited')
-        if any(any(matches(r['path'], p) for p in a['inputs']) for r in rejected):
+        if any(any(blocks(r['path'], p) for p in a['inputs']) for r in rejected):
             reasons.append('rejected_entries')
         if f is None and 'artifact_missing' not in reasons:
             reasons.append('artifact_missing')
@@ -576,8 +587,10 @@ def check(root, mpath):
     changes = {k: sorted(v) for k, v in union.items()}
     changes['renamed'] = [{'from': f, 'to': t} for f, t in changes['renamed']]
     stale = sorted(n for n, r in report.items() if r['status'] == 'stale')
+    unowned = sorted(f for f in changes['added'] + [r['to'] for r in changes['renamed']]
+                     if not any(i != '.' and matches(f, i) for a in m['artifacts'].values() for i in a['inputs']))
     return {'ok': True, 'fresh': not stale, 'stale_artifacts': stale, 'changes': changes,
-            'rejected': rejected, 'artifacts': report,
+            'rejected': rejected, 'artifacts': report, 'unowned_additions': unowned,
             'full_sync_required': all(a['fingerprint'] is None for a in m['artifacts'].values())}
 
 
@@ -590,10 +603,11 @@ def affected(root, mpath, paths):
             skipped.append({'path': p, 'reason': excluded(p)})
             continue
         hits = [n for n, a in m['artifacts'].items() if any(matches(p, i) for i in a['inputs'])]
+        owners = [n for n, a in m['artifacts'].items() if any(i != '.' and matches(p, i) for i in a['inputs'])]
         for n in hits:
             out.setdefault(n, []).append(p)
-        if not hits:
-            unmapped.append(p)
+        if not owners:
+            unmapped.append(p)  # only whole-repository coverage matched: decide ownership
     return {'ok': True, 'affected': dict(sorted(out.items())), 'unmapped': unmapped, 'excluded': skipped}
 
 
@@ -710,6 +724,7 @@ def main(argv=None):
             p.add_argument('--mode', choices=MODES)
         if name == 'stamp':
             p.add_argument('--artifact', action='append', default=[])
+            p.add_argument('--all', action='store_true', help='attest every artifact was regenerated from current sources')
             p.add_argument('--confirm-unchanged', action='store_true',
                            help='allow stamping artifacts whose content did not change although sources did')
         if name == 'affected':
@@ -736,7 +751,7 @@ def main(argv=None):
             validate_manifest(load_json(manifest_path(root, a.manifest)))
             result = {'ok': True}
         elif a.cmd == 'stamp':
-            result = stamp(root, manifest_path(root, a.manifest), a.artifact, a.confirm_unchanged)
+            result = stamp(root, manifest_path(root, a.manifest), a.artifact, a.confirm_unchanged, a.all)
         elif a.cmd == 'check':
             result = check(root, manifest_path(root, a.manifest))
             code = 0 if result['fresh'] else 1

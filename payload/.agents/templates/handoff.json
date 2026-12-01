@@ -10,7 +10,7 @@
   "modified_files": [],
   "diff_refs": [".agent-runs/<run-id>/worktree.diff (approved scope only, reviewed for secrets)"],
   "verification": [
-    {"command": "exact command", "exit_code": null, "status": "not_run", "evidence": ".agent-runs/<run-id>/<log>", "evidence_sha256": null}
+    {"command": "exact command", "exit_code": null, "status": "not_run", "evidence": ".agent-runs/<run-id>/<log>", "evidence_sha256": null, "input_fingerprint": null}
   ],
   "findings": [],
   "rulings": [],
