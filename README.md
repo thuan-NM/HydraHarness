@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/lardva-logo.svg" alt="Lardva caterpillar logo" width="120">
+  <img src="assets/lardva-logo.svg" alt="Lardva caterpillar logo" width="200">
 </p>
 
 <h1 align="center">Lardva</h1>
@@ -141,16 +141,17 @@ Lardva adapts to a project through generated context instead of hand-edited shar
 
 Generated context lives in `.agents/context/` (`architecture.md`, `codebase-map.md`, `conventions.md`, `business-invariants.md`, `verification.md`, `risk-map.md`, `spec-index.md`, `spec-drift.md`, `manifest.json`) plus the user-owned `.agents/PROJECT.md`. Every material claim is tagged VERIFIED, INFERRED or UNKNOWN with its source. The manifest records, per artifact, an owner (`generated` or `user`), explicit input paths/globs, and the hashes of those inputs and of the artifact at the last stamp.
 
-1. **Initial synchronization** (`context-sync`): `context.py discover` finds instructions, manifests, lockfiles, CI, tooling, specs and source roots and proposes a mode (INFERRED); the agent maps architecture, commands, invariants and risk from evidence; `context.py init` seeds the manifest (never overwrites); after writing, `context.py stamp` records hashes and `context.py check` must exit 0.
-2. **Incremental refresh** (`context-refresh`): `context.py check` hashes current files, including uncommitted and untracked ones, and lists stale artifacts; `context.py affected --paths ...` maps a task's changed paths. Only stale artifacts are rewritten and re-stamped. `stamp` needs an explicit scope (`--artifact` or `--all`) and refuses an artifact whose sources changed but whose bytes did not (override with `--confirm-unchanged` after checking it). `codebase-map.md` depends on the whole repository so additions are never missed; unknown impact falls back to full sync.
+1. **Initial synchronization** (`context-sync`): `context.py discover` finds instructions, manifests, lockfiles, CI, tooling, specs and source roots and proposes a mode (INFERRED, never hybrid; it flags when confirmation is needed); the agent maps architecture, commands, invariants and risk from evidence; `context.py init` seeds the manifest (never overwrites); the agent runs `context.py capture` before reading sources and `context.py stamp --capture` after writing, so context is bound to the sources it was generated from; `context.py check` must then exit 0.
+2. **Incremental refresh** (`context-refresh`): `context.py check` hashes current files, including uncommitted and untracked ones, and lists stale artifacts; `context.py affected --paths ...` maps a task's changed paths. Only stale artifacts are rewritten and re-stamped. `stamp` needs an explicit scope (`--artifact` or `--all`) and a capture; it refuses sources that changed after capture, artifacts whose sources changed but whose bytes did not (override with `--confirm-unchanged` after checking), and concurrent stamps (lock file). Artifacts whose owner code is unknown (`architecture`, `codebase-map`, `business-invariants`, `risk-map`, `spec-drift`) depend on the whole repository; targeted artifacts are also marked stale when new specs, manifests, CI, tooling or instruction files appear outside their inputs. `fresh` means all standard artifacts are present and their source fingerprints match; artifact content is never verified. Unknown impact falls back to full sync.
 3. **Specification reconciliation** (`spec-reconciliation`): classifies each FR/NFR/AC/ADR/epic/invariant as IMPLEMENTED, PARTIAL, MISSING, DEVIATES, UNVERIFIED or NOT_APPLICABLE into `spec-drift.md`, keeping intended and observed behavior separate. It never edits specs or code.
-4. **Session handoff and resume** (`session-handoff`): SAVE writes `.agent-runs/<run-id>/handoff.json` (template `.agents/templates/handoff.json`) embedding `context.py fingerprint`; RESUME runs `context.py handoff-check`, which rejects other repositories, corrupted or edited fingerprints (a checksum, not a signature) and credential-like content, and reports HEAD, worktree (including staged index content), scoped-source, context and evidence-log changes that require revalidation.
+4. **Session handoff and resume** (`session-handoff`): SAVE writes `.agent-runs/<run-id>/handoff.json` (template `.agents/templates/handoff.json`) embedding `context.py fingerprint`; RESUME runs `context.py handoff-check`, which rejects other repositories, corrupted or edited fingerprints (a checksum, not a signature) and credential-like content, validates the execution-state contract (scope, requirements, tasks, findings, verification, budget, next action), and reports HEAD, worktree (including staged index content), scoped-source and context changes. Repository freshness (`current`) is reported separately from each pass claim, which is `supported` only while its evidence log and gate inputs are unchanged.
 
 ```bash
 python3 .agents/scripts/context.py discover --root .
 python3 .agents/scripts/context.py init --root .            # seeds .agents/context/manifest.json
-python3 .agents/scripts/context.py stamp --root . --all     # after all artifacts are written; else --artifact <path>
-python3 .agents/scripts/context.py check --root .           # 0 fresh, 1 stale, 2 invalid/missing
+python3 .agents/scripts/context.py capture --root . --all --out .agent-runs/demo/capture.json   # before reading sources
+python3 .agents/scripts/context.py stamp --root . --all --capture .agent-runs/demo/capture.json  # after writing; else --artifact <path>
+python3 .agents/scripts/context.py check --root .           # 0 fresh, 1 stale or incomplete, 2 invalid/missing
 python3 .agents/scripts/context.py affected --root . --paths src/app.py docs/SRS.md
 python3 .agents/scripts/context.py fingerprint --root . --paths src tests --out .agent-runs/demo/fingerprint.json
 python3 .agents/scripts/context.py handoff-check --root . --handoff .agent-runs/demo/handoff.json   # 0 current, 1 stale, 2 invalid, 3 other repo
@@ -227,9 +228,12 @@ payload/                      everything copied into a project
 
 - No daemon, controller, scheduler, budget enforcement, automatic resume or ML router. Stop-loss rules and quality gates are instructions; the utilities validate artifacts but do not enforce provider usage, time, permissions or workflow transitions.
 - Skills guide the model; they do not guarantee that it complies.
-- Stamping context is an attestation by the agent; `context.py` cannot check that artifact text is semantically correct.
+- Stamping context is an attestation by the agent; `context.py` cannot check that artifact text is semantically correct. Capture binds sources and the artifact's prior bytes, but two sessions writing the same artifact at once can still mix outputs: keep one writer per worktree, as `POLICY.md` requires. Direct manifest edits are not locked; `stamp` refuses to overwrite one that lands before its final write, but an edit saved in the last instant before the atomic replace can still be lost.
 - Repositories without Git or without commits report `identity_unverified` and are never `current`, but a different such project cannot be told apart. Intentional symlinks inside the repository make the default `.` input of `codebase-map.md` unstampable; replace it with explicit roots.
-- On Windows without symlink privilege, the existing `test_symlink` evidence test errors at symlink creation; the context tests use a directory junction instead.
+- On Windows without symlink privilege, `test_symlink` is reported as skipped; mocked symlink and real junction tests keep the rejection covered there, and CI runners execute the real symlink test.
+- A pass claim is checked against the gate fingerprint's paths only; gate dependencies outside those paths (shared configuration, other test directories) are not detected unless included with `--paths`.
+- Name-based discovery recognizes common build, CI and specification files only; unusual build inputs (for example `cmake/toolchain.cmake`) need to be added to `verification.md`'s inputs by hand.
+- A literal input whose parent directory cannot be read is treated as absent; scans report unreadable directories they reach, but not ones hidden behind a denied lookup.
 - No `lardva` CLI or package exists yet; installation is `install.py` from a clone. A CLI and package distribution are possible future work, not available functionality.
 - The bundled tests do not prove that a Claude-Codex workflow has run end to end.
 
