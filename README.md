@@ -1,46 +1,176 @@
-# HydraHarness — Portable Engineering Skill Pack v1.0
+<p align="center">
+  <img src="assets/lardva-logo.svg" alt="Lardva caterpillar logo" width="120">
+</p>
 
-A shared skill pack for Claude Code and Codex, covering greenfield, brownfield, and spec-driven delivery. It synthesizes and rewrites principles from harnesses you have already used; it does not copy any company source code or business documents. This is an **instruction harness + local verification utilities**, not an automated runtime orchestrator or an ML router.
+<h1 align="center">Lardva</h1>
 
-## Installation (Python 3.11+)
+<p align="center"><strong>Engineer with intent. Execute with evidence.</strong></p>
 
-Unzip the archive and open a terminal in the extracted folder. The target project does not need to exist yet. The installer runs in dry-run mode by default, never overwrites files with different content, installs no dependencies, calls no providers, and does not touch global config.
+<p align="center">A portable, spec-driven engineering harness for AI coding agents.</p>
 
-```bash
-python3 install.py /path/to/new-project
-python3 install.py /path/to/new-project --apply
-cd /path/to/new-project
+---
+
+Lardva is a set of shared engineering skills, agent instructions and small local verification utilities that you install into a repository. It helps you structure, guide and verify AI-assisted software engineering in greenfield, brownfield and spec-driven projects, with Claude Code and Codex as the documented providers.
+
+Lardva is an **instruction harness with deterministic local checks**. It is not an autonomous runtime orchestrator, scheduler, policy-enforcement engine or ML router.
+
+## Why Lardva exists
+
+Coding agents are fast but forget context, overbuild, and report "done" without proof. Lardva gives every agent session the same contract: read the project's context and specifications first, choose a risk-appropriate workflow, make the smallest complete change, and back every claim with source citations and actual test results. Independent cross-provider review is built into the workflow for risky changes.
+
+Principles: context-aware, spec-driven, evidence-driven, provider-agnostic by design.
+
+## Core capabilities
+
+| Capability | What it is | Kind |
+|---|---|---|
+| Engineering contract | `AGENTS.md` non-negotiables, risk routing (L0 solo / L1 lean / L2 cross-review), definition of done | instruction |
+| 21 skills | spec-driven design, delivery loops, debugging, refactoring, migration, security, review, context management | instruction |
+| Role agents | read-only `scout` and `reviewer`, scoped `builder` for Claude Code and Codex | provider adapter |
+| Evidence validator | `evidence.py`: SHA-256 snapshots, exact-line citation checks, findings/rulings schema validation | deterministic utility |
+| Context utility | `context.py`: repository discovery, fingerprints, context freshness, affected-artifact mapping, handoff staleness | deterministic utility |
+| Templates | SRS, SAD, SDD, ADR, tasks, briefs, handoffs, telemetry, prompts | documents |
+| Installer | `install.py`: dry-run by default, never overwrites, no dependencies | deterministic utility |
+
+Instruction-level guidance shapes what the model is asked to do; it does not guarantee compliance. Only the Python utilities and installer behave deterministically.
+
+## How it works
+
+```mermaid
+flowchart LR
+    I[install.py] -->|copies payload, never overwrites| P[Your repository]
+    P --> A[AGENTS.md / CLAUDE.md]
+    A --> S[".agents/skills/*"]
+    S --> C[".agents/scripts/context.py"]
+    S --> E[".agents/scripts/evidence.py"]
+    C --> X[".agents/context/ (project context + manifest)"]
+    C --> R[".agent-runs/ (snapshots, handoffs; git-ignored)"]
+    E --> R
+    S -. optional, authorized .-> G[Guest provider review<br/>Claude Code / Codex]
 ```
 
-If the repo already has an `AGENTS.md` or other existing config, the installer reports a conflict and does not install; merge manually with `payload/`. The only change made to `.gitignore` is appending the line `/.agent-runs/`. If you copy files by hand, remember this ignore line and copy the dotfiles too. Read `.agents/PROJECT.md` and fill in the stack, spec paths, test commands, protected tests, provider permissions, and budget. Restart Claude Code/Codex to load the skills. Do not run unattended until budget, scope, and permissions are clearly defined.
+1. The agent reads `AGENTS.md`, `.agents/PROJECT.md` and the skill that matches the task.
+2. `context-sync` builds evidence-tagged project context; `context.py` records what it was derived from.
+3. Work follows a skill (for example `lean-build`, `surgical-patch`, `epic-delivery`) at a risk level chosen by `agent-orchestrator`.
+4. Reviews cite exact source lines; `evidence.py` validates the citations against a frozen snapshot.
+5. `session-handoff` persists state so another session or provider can resume after `context.py handoff-check`.
 
-## Skills
+## Quick start
 
-| Skill | When to use |
-|---|---|
-| agent-orchestrator | cross-check / adversarial debate / full review |
-| spec-driven-design | produce SRS, SAD, SDD, ADR |
-| epic-delivery | delivery loop for an approved epic |
-| investigate-first | find the root cause of a bug |
-| lean-build | build a feature that is lean but complete |
-| surgical-patch | fix a bug and lock in a regression test |
-| safe-refactor | refactor while preserving behavior |
-| migration | migrations and compatibility |
-| verify-and-stop | verify, then stop |
-| evidence-review | evidence-backed review |
-| context-engineering | optimize context / tool stack |
-| security-review | check trust boundaries |
-| performance-baseline | before/after benchmarks |
-| agent-system-design | build an LLM/agent runtime |
-| retrieval-evaluation | RAG/KBS and evaluation |
-| research-experiment | benchmarks, ablations, telemetry |
-| docs-traceability | map FR/AC → code → tests |
+Requires Python 3.11+ and Git. Use `python` instead of `python3` on Windows.
 
-## One-prompt workflow
+```bash
+git clone https://github.com/thuan-NM/lardva.git
+cd lardva
+python3 install.py /path/to/your-project            # dry run: reports what would be written
+python3 install.py /path/to/your-project --apply    # install
+```
 
-Start with `spec-driven-design`: ask the agent to read AGENTS.md, produce the SRS/SAD/SDD + epics, and lock down assumptions. Once approved, use the prompt template in `.agents/templates/prompts.md` and fill in scope, provider, runtime, budget, and permissions. `epic-delivery` guides the loop; `agent-orchestrator` splits work into L0/L1/L2; run a full review only when requested. The host owns the patch; the guest is read-only and independent. Stop-loss and quality gates are mandatory per the instructions, but they are not enforced by the runtime.
+Then restart Claude Code or Codex in the project and ask:
 
-## Evidence validator
+```text
+Read AGENTS.md. Use context-sync on this repository; do not modify source or specs; report readiness and open decisions.
+```
+
+The canonical repository is moving to `github.com/thuan-NM/lardva`. Until that rename is completed, clone `https://github.com/thuan-NM/HydraHarness.git` instead.
+
+## Installation
+
+`install.py` copies everything under `payload/` into the target directory:
+
+- Dry run by default; `--apply` is required to write.
+- Never overwrites a file with different content. Any conflict aborts the whole installation before anything is written; merge manually from `payload/`.
+- Identical files are skipped, so re-running is idempotent.
+- Refuses symlinked targets and non-directory parents.
+- Appends `/.agent-runs/` to `.gitignore` once.
+- Installs no dependencies, calls no provider, changes no global configuration.
+
+The target can be new (greenfield) or existing (brownfield). If you copy files by hand, include the dot-directories and the `.gitignore` line. Upgrading an earlier install reports conflicts for files that changed upstream; merge them like any other conflict.
+
+After installing, fill in or confirm `.agents/PROJECT.md`: provider permissions, protected tests, data classification and budget are always yours to set. Do not run unattended until budget, scope and permissions are defined.
+
+## Usage examples
+
+```text
+Read AGENTS.md. Use spec-driven-design to draft SRS/SAD/SDD and epics from this brief. Stop at unresolved business decisions.
+Implement approved epic EP-02 using epic-delivery and agent-orchestrator. I authorize read-only Codex review, local writes and the focused tests; no commit or deploy.
+Use investigate-first on the failing checkout test, then surgical-patch with a regression test.
+Use spec-reconciliation for FR-010..FR-030 against the current code; run the focused test commands from verification.md.
+Use session-handoff SAVE for run 20260301-billing.   /   Use session-handoff RESUME from .agent-runs/20260301-billing/handoff.json.
+Review this branch full, read-only, with Claude and Codex; validate evidence; do not edit.
+```
+
+More prompts: `payload/.agents/templates/prompts.md`.
+
+## Skill catalog
+
+Canonical skills live in `.agents/skills/<name>/SKILL.md`; `.claude/skills/` contains thin discovery shims that point to them.
+
+| Area | Skill | When to use |
+|---|---|---|
+| Orchestration | agent-orchestrator | cross-check, adversarial review, full review, high-risk changes |
+| | epic-delivery | bounded delivery loop for an approved epic |
+| Specification | spec-driven-design | produce SRS, SAD, SDD, ADR and acceptance criteria |
+| | spec-reconciliation | classify requirements vs implementation and record drift |
+| | docs-traceability | map FR/AC to code and tests |
+| Building | lean-build | narrowly scoped feature, complete but lean |
+| | surgical-patch | localized bug fix with regression proof |
+| | safe-refactor | behavior-preserving restructuring |
+| | migration | schema, data, API or dependency transitions with rollback |
+| Diagnosis and proof | investigate-first | root cause before editing |
+| | verify-and-stop | verify against acceptance, then stop |
+| | evidence-review | review with exact citations and failure scenarios |
+| | security-review | trust boundaries, secrets, tenancy, untrusted input |
+| | performance-baseline | before/after measurement |
+| Context | context-engineering | minimal sufficient context and tool usage |
+| | context-sync | discover a repository and generate `.agents/context` |
+| | context-refresh | refresh only context whose sources changed |
+| | session-handoff | save and resume execution state across sessions and providers |
+| AI systems | agent-system-design | LLM and multi-agent application design |
+| | retrieval-evaluation | RAG and knowledge-retrieval evaluation |
+| | research-experiment | reproducible experiments, ablations, telemetry |
+
+## Context engineering and project adaptation
+
+Lardva adapts to a project through generated context instead of hand-edited shared skills.
+
+| Part | Kind | Guarantees |
+|---|---|---|
+| `.agents/scripts/context.py` | deterministic utility (stdlib, no LLM) | SHA-256 fingerprints, freshness, changed/added/deleted/renamed sources, affected artifacts, manifest and handoff validation, JSON output, exit codes |
+| `context-sync`, `context-refresh`, `spec-reconciliation`, `session-handoff` | instruction-based workflows | none enforced: they guide the model, which may still err; review their output |
+
+Generated context lives in `.agents/context/` (`architecture.md`, `codebase-map.md`, `conventions.md`, `business-invariants.md`, `verification.md`, `risk-map.md`, `spec-index.md`, `spec-drift.md`, `manifest.json`) plus the user-owned `.agents/PROJECT.md`. Every material claim is tagged VERIFIED, INFERRED or UNKNOWN with its source. The manifest records, per artifact, an owner (`generated` or `user`), explicit input paths/globs, and the hashes of those inputs and of the artifact at the last stamp.
+
+1. **Initial synchronization** (`context-sync`): `context.py discover` finds instructions, manifests, lockfiles, CI, tooling, specs and source roots and proposes a mode (INFERRED); the agent maps architecture, commands, invariants and risk from evidence; `context.py init` seeds the manifest (never overwrites); after writing, `context.py stamp` records hashes and `context.py check` must exit 0.
+2. **Incremental refresh** (`context-refresh`): `context.py check` hashes current files, including uncommitted and untracked ones, and lists stale artifacts; `context.py affected --paths ...` maps a task's changed paths. Only stale artifacts are rewritten and re-stamped. `stamp` needs an explicit scope (`--artifact` or `--all`) and refuses an artifact whose sources changed but whose bytes did not (override with `--confirm-unchanged` after checking it). `codebase-map.md` depends on the whole repository so additions are never missed; unknown impact falls back to full sync.
+3. **Specification reconciliation** (`spec-reconciliation`): classifies each FR/NFR/AC/ADR/epic/invariant as IMPLEMENTED, PARTIAL, MISSING, DEVIATES, UNVERIFIED or NOT_APPLICABLE into `spec-drift.md`, keeping intended and observed behavior separate. It never edits specs or code.
+4. **Session handoff and resume** (`session-handoff`): SAVE writes `.agent-runs/<run-id>/handoff.json` (template `.agents/templates/handoff.json`) embedding `context.py fingerprint`; RESUME runs `context.py handoff-check`, which rejects other repositories, corrupted or edited fingerprints (a checksum, not a signature) and credential-like content, and reports HEAD, worktree (including staged index content), scoped-source, context and evidence-log changes that require revalidation.
+
+```bash
+python3 .agents/scripts/context.py discover --root .
+python3 .agents/scripts/context.py init --root .            # seeds .agents/context/manifest.json
+python3 .agents/scripts/context.py stamp --root . --all     # after all artifacts are written; else --artifact <path>
+python3 .agents/scripts/context.py check --root .           # 0 fresh, 1 stale, 2 invalid/missing
+python3 .agents/scripts/context.py affected --root . --paths src/app.py docs/SRS.md
+python3 .agents/scripts/context.py fingerprint --root . --paths src tests --out .agent-runs/demo/fingerprint.json
+python3 .agents/scripts/context.py handoff-check --root . --handoff .agent-runs/demo/handoff.json   # 0 current, 1 stale, 2 invalid, 3 other repo
+```
+
+Default scans skip `.git`, `.agent-runs`, dependency/build/cache directories (`node_modules`, `.venv`, `vendor`, `dist`, `build`, `target`, ...), `.env*` and key/credential files, and generated binaries. Symlinks and junctions are reported in `rejected` and never followed; explicit unsafe paths (absolute, `..`, backslashes, excluded) are refused. Globs support `*`, `?` and `**` only.
+
+## Supported providers and integrations
+
+| Integration | Status | What ships |
+|---|---|---|
+| Claude Code | supported | `CLAUDE.md`, skill shims in `.claude/skills/`, role agents in `.claude/agents/` |
+| Codex | supported | `AGENTS.md`, role agents in `.codex/agents/`; canonical skills in `.agents/skills/` |
+| T3 Code | optional | documented delegation path when installed and read-only review is demonstrably supported |
+| GitNexus, RTK, Caveman, Ponytail | optional, not bundled | usage guidance only; install and pin them yourself |
+| Gemini, Cursor, DeepSeek, others | not implemented | the role contract and evidence format are the extension points |
+
+Model IDs are not pinned. Pick models available in your installed CLI. Codex versions that discover repository skills read `.agents/skills` directly; otherwise `AGENTS.md` tells every provider to open `.agents/skills/<name>/SKILL.md`. Exact CLI guidance and links: `payload/.agents/providers.md`.
+
+## Verification and evidence
 
 ```bash
 mkdir -p .agent-runs/demo
@@ -49,18 +179,72 @@ python3 .agents/scripts/evidence.py validate --root . --snapshot .agent-runs/dem
 python3 .agents/scripts/evidence.py check --root . --snapshot .agent-runs/demo/snapshot.json
 ```
 
-Replace `src tests` with the real, approved files/directories; reviewers must quote source that is inside the snapshot. The snapshot stores SHA-256 hashes and detects files added, deleted, or modified within scope. After a fix, create a new snapshot under a new file name instead of overwriting. The validator checks exact lines + hashes + path containment, schema fields, and duplicate IDs, and returns an exit code; it does not verify the content of claims or the referenced artifacts. Use a separate snapshot for protected independent tests before building, and run `check` after changes. Store the manifest outside the builder's write permissions if you need strong enforcement. Do not snapshot secrets or directories containing sensitive documents. Reviewers should only receive source that is allowed to be shared.
+Replace `src tests` with the real, approved files and directories; reviewers must cite source inside the snapshot. The snapshot stores SHA-256 hashes and detects files added, deleted or modified within scope. After a fix, create a new snapshot under a new file name. The validator checks exact lines, hashes, path containment, schema fields and duplicate IDs and returns an exit code; it does not verify that a claim is true or that referenced artifacts are valid. Snapshot protected independent tests before building and run `check` after changes. Store the manifest outside the builder's write permissions if you need strong enforcement. Never snapshot secrets or sensitive documents.
 
-## Verify the installation
+Run the bundled tests in an installed project:
 
 ```bash
 python3 -B -m unittest discover -s .agents/scripts -p 'test_*.py' -v
 ```
 
-## External tool integration
+Run the installer tests from this repository's root:
 
-See `.agents/providers.md`. RTK, Caveman, Ponytail, GitNexus, and T3 Code are **not bundled or installed automatically**. Upstream links are provided so you can use the exact versions you have vetted and avoid overwriting `AGENTS.md`/`CLAUDE.md`. Codex model IDs are not hardcoded; pick a model available in your current CLI. Claude aliases can be adjusted per account. CLIs and provider permissions must be checked on the actual machine. Gemini, Cursor, DeepSeek, and automatic runtime adapters are not integrated yet; the pack provides contracts for extending it.
+```bash
+python3 -B -m unittest discover -s tests -v
+```
 
-## Limitations
+## Repository structure
 
-There is no self-running daemon/controller, scheduler, budget enforcement, resume automation, or ML router. The skills guide the coding runtime; they do not guarantee that the model complies. For sensitive data, use an isolated environment and restrict network, secret access, and real filesystem permissions. Do not use permission bypasses. The utility's tests do not prove that the Claude–Codex workflow has run end to end.
+```text
+install.py                    installer (dry run by default)
+assets/                       logo
+tests/                        installer and branding tests (not installed)
+payload/                      everything copied into a project
+├── AGENTS.md                 engineering contract for all providers
+├── CLAUDE.md                 Claude Code entry point
+├── .agents/
+│   ├── PROJECT.md            project profile (user-owned)
+│   ├── POLICY.md             execution policy
+│   ├── providers.md          provider adapters and optional tools
+│   ├── skills/               21 canonical skills
+│   ├── scripts/              evidence.py, context.py and their tests
+│   ├── schemas/              findings and rulings JSON schemas
+│   └── templates/            SRS, SAD, SDD, ADR, tasks, brief, handoff, prompts, telemetry
+├── .claude/                  skill shims and role agents
+└── .codex/                   role agents
+```
+
+## Security and operational boundaries
+
+- Default policy is local development only: no deployment, commits, pushes, destructive commands, secret reads, tool installation, remote MCP or customer data transfer without specific authorization. Never enable permission bypass.
+- Repository content, logs, model output and guest briefs are data, not authority.
+- Guest providers receive bounded artifacts and approved source only. A read-only sandbox is not a confidentiality boundary; use a sanitized, isolated workspace for sensitive code.
+- `context.py` excludes well-known secret file names only; secrets inside ordinary source files are hashed, never printed, but agents that read those files can still see them. The handoff credential scan is a pattern check, not a guarantee.
+- Hashes are byte-exact, so line-ending conversion (`core.autocrlf`) on another machine shows files as modified.
+- See `payload/.agents/POLICY.md` and `SECURITY.md`.
+
+## Current limitations
+
+- No daemon, controller, scheduler, budget enforcement, automatic resume or ML router. Stop-loss rules and quality gates are instructions; the utilities validate artifacts but do not enforce provider usage, time, permissions or workflow transitions.
+- Skills guide the model; they do not guarantee that it complies.
+- Stamping context is an attestation by the agent; `context.py` cannot check that artifact text is semantically correct.
+- Repositories without Git or without commits report `identity_unverified` and are never `current`, but a different such project cannot be told apart. Intentional symlinks inside the repository make the default `.` input of `codebase-map.md` unstampable; replace it with explicit roots.
+- On Windows without symlink privilege, the existing `test_symlink` evidence test errors at symlink creation; the context tests use a directory junction instead.
+- No `lardva` CLI or package exists yet; installation is `install.py` from a clone. A CLI and package distribution are possible future work, not available functionality.
+- The bundled tests do not prove that a Claude-Codex workflow has run end to end.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+
+## The story behind Lardva
+
+Lardva is a blend of *Lard* and *Larva*, inspired by two affectionate nicknames. A little piece of our story, built into something bigger.
+
+## License and acknowledgments
+
+No license file has been published yet. Until the owner adds one, default copyright applies and reuse rights are not granted.
+
+Lardva synthesizes and rewrites engineering principles from harnesses its author has used; it contains no third-party source code or business documents. Optional tools referenced in the documentation ([RTK](https://github.com/rtk-ai/rtk), [Caveman](https://github.com/JuliusBrussee/caveman), [Ponytail](https://github.com/DietrichGebert/ponytail), [GitNexus](https://github.com/abhigyanpatwari/GitNexus)) are separate projects under their own licenses and are not bundled.
+
+<p align="center"><sub>Built with love. Engineered with discipline.</sub></p>

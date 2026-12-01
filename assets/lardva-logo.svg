@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80" role="img" aria-labelledby="t">
+  <title id="t">Lardva caterpillar</title>
+  <g stroke="#2E6B3A" stroke-width="2">
+    <circle cx="22" cy="54" r="12" fill="#7DBE6E"/>
+    <circle cx="40" cy="50" r="14" fill="#6FB35F"/>
+    <circle cx="60" cy="48" r="15" fill="#62A853"/>
+    <circle cx="82" cy="42" r="17" fill="#55A047"/>
+  </g>
+  <g stroke="#2E6B3A" stroke-width="2" stroke-linecap="round" fill="none">
+    <path d="M76 26 C74 18 70 14 66 12"/>
+    <path d="M88 26 C90 18 94 14 98 12"/>
+  </g>
+  <circle cx="66" cy="12" r="2.5" fill="#2E6B3A"/>
+  <circle cx="98" cy="12" r="2.5" fill="#2E6B3A"/>
+  <circle cx="76" cy="40" r="3.2" fill="#1F2A22"/>
+  <circle cx="89" cy="40" r="3.2" fill="#1F2A22"/>
+  <circle cx="77" cy="39" r="1" fill="#FFFFFF"/>
+  <circle cx="90" cy="39" r="1" fill="#FFFFFF"/>
+  <path d="M78 48 Q82.5 52 87 48" stroke="#1F2A22" stroke-width="1.8" stroke-linecap="round" fill="none"/>
+</svg>
