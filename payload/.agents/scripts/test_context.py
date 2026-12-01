@@ -907,10 +907,11 @@ class CrossReviewRegressionTests(Repo):
     def test_r4_cl01_owner_edit_of_user_artifact_needs_no_flag(self):
         name = '.agents/PROJECT.md'
         self.write('AGENTS.md', 'changed instructions\n')
+        self.write(name, 'owner updated the profile\n')  # owner edit lands before the capture (the R4 case)
         cap = Path(tempfile.mkdtemp()) / 'cap.json'
         self.assertEqual(self.cli('capture', '--artifact', name, '--out', str(cap))[0], 0)
-        self.write(name, 'owner updated the profile\n')
         self.assertEqual(self.cli('stamp', '--artifact', name, '--capture', str(cap))[0], 0)
+        self.assertEqual(self.cli('check')[1]['artifacts'][name]['status'], 'fresh')
 
     def test_r3_cl01_user_owned_stale_restamp_needs_confirmation(self):
         self.write('AGENTS.md', 'changed instructions\n')
