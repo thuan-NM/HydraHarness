@@ -10,6 +10,7 @@ Exit codes: 0 ok/fresh, 1 stale or changed, 2 invalid input/manifest/unsafe
 path, 3 incompatible repository (handoff from another repository).
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -45,18 +46,23 @@ BINARY_SUFFIXES = {
     '.rar', '.log', '.tmp', '.swp', '.db', '.sqlite', '.sqlite3',
 }
 
+# Never scanned under any spelling: case-insensitive filesystems resolve '.GIT' to '.git'.
+CI_EXCLUDED = {'.git', '.hg', '.svn', '.agent-runs'}
+
 # Standard artifacts and the discovery categories that seed their inputs.
 ARTIFACTS = {
     '.agents/PROJECT.md': ('user', ('instructions', 'manifests')),
     '.agents/context/architecture.md': ('generated', ('specs', 'manifests', 'source_roots')),
     '.agents/context/codebase-map.md': ('generated', ('source_roots', 'manifests')),
     '.agents/context/conventions.md': ('generated', ('instructions', 'tooling')),
-    '.agents/context/business-invariants.md': ('generated', ('specs',)),
+    '.agents/context/business-invariants.md': ('generated', ('specs', 'source_roots')),
     '.agents/context/verification.md': ('generated', ('manifests', 'lockfiles', 'ci', 'tooling')),
     '.agents/context/risk-map.md': ('generated', ('source_roots', 'specs')),
     '.agents/context/spec-index.md': ('generated', ('specs',)),
     '.agents/context/spec-drift.md': ('generated', ('specs', 'source_roots')),
 }
+
+RELEVANT = {name: set(keys) - {'source_roots'} for name, (_, keys) in ARTIFACTS.items()}
 
 DISCOVERY = {
     'manifests': {'package.json', 'pyproject.toml', 'setup.py', 'setup.cfg', 'Pipfile', 'go.mod',
@@ -73,15 +79,28 @@ DISCOVERY = {
                 'noxfile.py', '.pre-commit-config.yaml', '.golangci.yml', '.golangci.yaml',
                 'phpunit.xml', 'phpunit.xml.dist', '.prettierrc', '.eslintrc', '.eslintrc.json',
                 '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.yml', 'biome.json', 'turbo.json',
-                'nx.json', 'lerna.json', 'babel.config.js'},
+                'nx.json', 'lerna.json', 'babel.config.js', 'CMakePresets.json', 'CMakeUserPresets.json',
+                'meson.build', 'WORKSPACE', 'WORKSPACE.bazel', 'MODULE.bazel', 'BUILD.bazel', '.bazelrc',
+                'justfile', 'Taskfile.yml', '.tool-versions', '.nvmrc', '.python-version'},
 }
 TOOLING_PREFIXES = ('eslint.config.', 'jest.config.', 'vitest.config.', 'tsconfig', 'webpack.config.',
                     'vite.config.', 'playwright.config.', 'cypress.config.', 'karma.conf.')
 CI_FILES = {'.gitlab-ci.yml', 'azure-pipelines.yml', 'Jenkinsfile', 'bitbucket-pipelines.yml'}
-CI_DIRS = ('.github/workflows/', '.circleci/', '.buildkite/')
+CI_DIRS = ('.github/workflows/', '.github/actions/', '.circleci/', '.buildkite/')
 SPEC_DIRS = {'docs', 'doc', 'spec', 'specs', 'adr', 'adrs', 'decisions', 'requirements', 'rfcs'}
 SPEC_NAME = re.compile(r'(^|[-_.])(srs|sad|sdd|adr|prd|requirements?|architecture|design|epics?)'
                        r'([-_.]|\d|$)', re.I)
+FORMAL_SPEC_DIRS = SPEC_DIRS - {'docs', 'doc'}  # generic docs need a spec-like name to count as formal
+IMPL_EXT = {'.py', '.pyi', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.go', '.rs', '.java', '.kt', '.kts',
+            '.scala', '.cs', '.fs', '.vb', '.rb', '.php', '.swift', '.m', '.mm', '.c', '.h', '.cc', '.cpp',
+            '.cxx', '.hpp', '.dart', '.ex', '.exs', '.erl', '.clj', '.lua', '.pl', '.r', '.jl', '.vue',
+            '.svelte', '.sql', '.sh', '.ps1', '.groovy', '.hs', '.ml', '.zig', '.sol'}
+TEST_HINT = re.compile(r'(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|[._-](test|spec)\.[^/]+$|_test\.[^/]+$')
+# Artifacts whose owner code cannot be known at init depend on the whole repository.
+WHOLE_REPO = {'.agents/context/architecture.md', '.agents/context/codebase-map.md',
+              '.agents/context/business-invariants.md', '.agents/context/risk-map.md',
+              '.agents/context/spec-drift.md'}
+FINDING_STATUS = ('OPEN', 'FIXED', 'REFUTED', 'CONTESTED', 'UNVERIFIED')
 HARNESS = {'.agents', '.claude', '.codex', '.github', '.vscode', '.cursor', '.devcontainer'}
 DOC_ONLY = {'readme', 'license', 'licence', 'changelog', 'notice', '.gitignore', '.gitattributes'}
 
@@ -120,7 +139,7 @@ def hash_file(path):
 def excluded(rel):
     """Return why a repository-relative POSIX path is excluded by default, or None."""
     parts = PurePosixPath(rel).parts
-    if any(p in EXCLUDED_DIRS for p in parts[:-1]) or (parts and parts[-1] in EXCLUDED_DIRS):
+    if any(p in EXCLUDED_DIRS or p.lower() in CI_EXCLUDED for p in parts):
         return 'dependency, cache or runtime directory'
     if rel == CONTEXT_DIR or rel.startswith(CONTEXT_DIR + '/'):
         return 'context artifact directory'
@@ -205,12 +224,14 @@ def resolve_base(root, base):
     target = root
     if base:
         for part in base.split('/'):
-            target = target / part
+            parent, target = target, target / part
             if not os.path.lexists(target):
                 return None
             reason = unsafe_entry(target, root)
             if reason:
                 raise Invalid(f'{base}: {reason}')
+            if part not in os.listdir(parent):
+                return None  # present only under another case spelling: treated as absent everywhere
     return target
 
 
@@ -227,6 +248,8 @@ def collect(root, patterns):
         if base == pattern and pattern != '.' and excluded(pattern):
             raise Invalid(f'{pattern}: explicitly requested path is excluded ({excluded(pattern)})')
         top = resolve_base(root, base)
+        if '.' in patterns and pattern != '.':
+            continue  # the whole-repository walk already covers this base
         if top is None or base in seen:
             continue
         seen.add(base)
@@ -237,7 +260,11 @@ def collect(root, patterns):
         if not top.is_dir():
             rejected[base] = 'not a regular file or directory'
             continue
-        for current, dirs, names in os.walk(top):
+        def unreadable(err):
+            rel = Path(err.filename).relative_to(root).as_posix() if err.filename else base
+            rejected[rel] = f'unreadable directory: {err.strerror}'
+
+        for current, dirs, names in os.walk(top, onerror=unreadable):
             cur = Path(current)
             keep = []
             for d in sorted(dirs):
@@ -370,48 +397,85 @@ def fingerprint(root, paths):
 
 # ---------------------------------------------------------------- discovery
 
+def classify(rel):
+    """Name/path categories of one repository-relative file; no content is read."""
+    parts = rel.split('/')
+    name = parts[-1]
+    low = name.lower()
+    cats = {cat for cat, names in DISCOVERY.items() if name in names}
+    pip = low.startswith('requirements') and low.endswith('.txt')  # dependency manifest, not a spec
+    if name.endswith(('.csproj', '.sln')) or pip:
+        cats.add('manifests')
+    if name.startswith(TOOLING_PREFIXES):
+        cats.add('tooling')
+    if name in CI_FILES or rel.startswith(CI_DIRS):
+        cats.add('ci')
+    if rel.startswith('.cursor/rules/'):
+        cats.add('instructions')
+    dirs = [p.lower() for p in parts[:-1]]
+    spec_name = bool(SPEC_NAME.search(PurePosixPath(name).stem))
+    if (not pip and low.endswith(('.md', '.rst', '.adoc', '.txt')) and not rel.startswith('.agents/')
+            and (spec_name or any(d in SPEC_DIRS for d in dirs))):
+        cats.add('specs')
+        if spec_name or any(d in FORMAL_SPEC_DIRS for d in dirs):
+            cats.add('formal_specs')
+    harness = parts[0] in HARNESS or rel in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')
+    if not harness and PurePosixPath(low).suffix in IMPL_EXT and not cats & {'manifests', 'tooling'}:
+        cats.add('implementation')
+        if TEST_HINT.search(rel):
+            cats.add('tests')
+    return cats
+
+
 def discover(root):
     """Name/path-based discovery only. Semantic interpretation belongs to context-sync."""
     files, rejected = collect(root, ['.'])
     cats = {k: [] for k in ('instructions', 'manifests', 'lockfiles', 'ci', 'tooling', 'specs')}
-    roots, code = set(), []
+    roots, code, impl, tests, formal = set(), [], [], [], []
     for rel in files:
         parts = rel.split('/')
-        name = parts[-1]
-        for cat, names in DISCOVERY.items():
-            if name in names:
-                cats[cat].append(rel)
-        if name.endswith('.csproj') or name.endswith('.sln') or name.startswith('requirements') and name.endswith('.txt'):
-            cats['manifests'].append(rel)
-        if name.startswith(TOOLING_PREFIXES):
-            cats['tooling'].append(rel)
-        if name in CI_FILES or rel.startswith(CI_DIRS):
-            cats['ci'].append(rel)
-        if rel.startswith('.cursor/rules/'):
-            cats['instructions'].append(rel)
-        low = name.lower()
-        pip = low.startswith('requirements') and low.endswith('.txt')  # dependency manifest, not a spec
-        is_spec = not pip and low.endswith(('.md', '.rst', '.adoc', '.txt')) and (
-            any(p.lower() in SPEC_DIRS for p in parts[:-1]) or SPEC_NAME.search(PurePosixPath(name).stem))
-        if is_spec and not rel.startswith('.agents/'):
-            cats['specs'].append(rel)
+        c = classify(rel)
+        for k in cats:
+            if k in c:
+                cats[k].append(rel)
+        if 'implementation' in c:
+            impl.append(rel)
+        if 'tests' in c:
+            tests.append(rel)
+        if 'formal_specs' in c:
+            formal.append(rel)
         harness = parts[0] in HARNESS or rel in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')
-        doc = PurePosixPath(name).stem.lower() in DOC_ONLY
-        if not (harness or doc or is_spec or rel in cats['instructions']):
+        doc = PurePosixPath(parts[-1]).stem.lower() in DOC_ONLY
+        if not (harness or doc or 'specs' in c or 'instructions' in c):
             code.append(rel)
             if len(parts) > 1 and parts[0] not in SPEC_DIRS:
                 roots.add(parts[0])
     cats = {k: sorted(set(v)) for k, v in cats.items()}
     top_level_code = sorted(r for r in code if '/' not in r and r not in sum(cats.values(), []))
     cats['source_roots'] = sorted(roots) + top_level_code
-    if not code:
-        mode, rule = 'greenfield', 'no implementation files outside harness, instructions and documents'
-    elif not cats['specs']:
-        mode, rule = 'brownfield', 'implementation files present; no specification documents found'
+    # Hybrid is never inferred from files: it is a decision about planned work.
+    app = [f for f in impl if f not in set(tests)]
+    if not impl:
+        mode, confirm, alt = 'greenfield', False, []
+        rule = 'no implementation source files (only specs, docs, configuration or manifests, if any)'
+    elif not app:
+        mode, confirm, alt = 'greenfield', True, ['brownfield']
+        rule = 'only test files, no application source: confirm'
+    elif formal:
+        mode, confirm, alt = 'brownfield', True, ['hybrid']
+        rule = ('implementation and formal specifications present; brownfield unless parts are being newly '
+                'built or modernized against the specs (hybrid): confirm')
+    elif not tests:
+        mode, confirm, alt = 'brownfield', True, ['greenfield']
+        rule = 'implementation without tests or formal specifications; may be a fresh scaffold: confirm'
     else:
-        mode, rule = 'hybrid', 'implementation files and specification documents both present; confirm with user'
+        mode, confirm, alt = 'brownfield', False, []
+        rule = 'implementation and tests present; no formal specifications found'
     return {'ok': True, 'files_scanned': len(files), 'categories': cats, 'rejected': rejected,
-            'mode_signal': {'value': mode, 'basis': 'INFERRED', 'rule': rule}}
+            'mode_signal': {'value': mode, 'basis': 'INFERRED', 'rule': rule, 'needs_confirmation': confirm,
+                            'alternatives': alt,
+                            'evidence': {'implementation_files': len(app), 'test_files': len(tests),
+                                         'formal_specs': formal[:20]}}}
 
 
 # ---------------------------------------------------------------- manifest
@@ -419,14 +483,24 @@ def discover(root):
 def manifest_path(root, name):
     """Manifest must be a repository-relative path reached without links."""
     check_rel(name)
-    resolve_base(root, name)
+    target = root
+    for part in name.split('/'):
+        parent, target = target, target / part
+        if not os.path.lexists(target):
+            break  # the rest is created fresh by init
+        reason = unsafe_entry(target, root)
+        if reason:
+            raise Invalid(f'{name}: {reason}')
+        if part not in os.listdir(parent):
+            raise Invalid(f'{name}: {part} differs in spelling from the file system entry; use its exact name')
     return root / name
 
 
-def drop_manifest(files, root, mpath):
-    """Remove the active manifest from sources, matching case-insensitively where the OS does."""
-    own = os.path.normcase(mpath.relative_to(root).as_posix())
-    for k in [k for k in files if os.path.normcase(k) == own]:
+def drop_manifest(files, root, mpath, artifacts=()):
+    """Remove the active manifest and the manifest's own artifacts (outputs, not inputs) from sources,
+    matching case-insensitively where the OS does."""
+    own = {os.path.normcase(mpath.relative_to(root).as_posix())} | {os.path.normcase(a) for a in artifacts}
+    for k in [k for k in files if os.path.normcase(k) in own]:
         del files[k]
 
 
@@ -458,13 +532,20 @@ def validate_manifest(m):
             raise Invalid(f'{name}: inputs must be a list')
         for p in a['inputs']:
             check_rel(p, allow_glob=True, allow_root=True)
+            if p != '.' and literal_base(p) == p and excluded(p):
+                raise Invalid(f'{name}: input {p} is excluded ({excluded(p)})')
         fp = a['fingerprint']
         if fp is None:
             continue
         if not a['inputs']:
             raise Invalid(f'{name}: stamped artifact must declare inputs')
-        if not isinstance(fp, dict) or set(fp) != {'artifact', 'sources'}:
-            raise Invalid(f'{name}: fingerprint needs exactly artifact, sources')
+        if not isinstance(fp, dict) or set(fp) not in ({'artifact', 'sources'}, {'artifact', 'sources', 'uncovered'}):
+            raise Invalid(f'{name}: fingerprint needs artifact, sources and optionally uncovered')
+        unc = fp.get('uncovered', [])
+        if not isinstance(unc, list) or any(not isinstance(x, str) for x in unc) or unc != sorted(set(unc)):
+            raise Invalid(f'{name}: uncovered must be a sorted list of paths')
+        for x in unc:
+            check_rel(x)
         sha = re.compile(r'^[0-9a-f]{64}$')
         if not isinstance(fp['artifact'], str) or not sha.match(fp['artifact']):
             raise Invalid(f'{name}: invalid artifact hash')
@@ -474,8 +555,6 @@ def validate_manifest(m):
             check_rel(src)
             if not isinstance(h, str) or not sha.match(h):
                 raise Invalid(f'{name}: invalid hash for {src}')
-            if not any(matches(src, p) for p in a['inputs']):
-                raise Invalid(f'{name}: recorded source {src} is outside declared inputs')
     return m
 
 
@@ -496,8 +575,8 @@ def init(root, out, mode):
             inputs |= SPEC_DIRS  # anchors: specs added later still mark spec artifacts stale
         if 'ci' in keys:
             inputs |= CI_FILES | {d.rstrip('/') for d in CI_DIRS}
-        if name.endswith('codebase-map.md') or not inputs:
-            inputs = {'.'}  # whole-repository coverage: no added file goes unnoticed
+        if name in WHOLE_REPO or not inputs:
+            inputs = {'.'}  # owner code unknown at init: conservative whole-repository dependency
         artifacts[name] = {'owner': owner, 'inputs': sorted(inputs), 'fingerprint': None}
     m = {'version': VERSION, 'mode': mode or 'unknown', 'artifacts': artifacts}
     validate_manifest(m)
@@ -525,54 +604,169 @@ def write_atomic(path, data):
         raise
 
 
-def stamp(root, mpath, selected, confirm_unchanged=False, all_artifacts=False):
-    m = validate_manifest(load_json(mpath))
+def select(m, selected, all_artifacts):
     if bool(selected) == bool(all_artifacts):
-        raise Invalid('name artifacts with --artifact, or pass --all to attest every artifact')
-    names = selected or sorted(m['artifacts'])
+        raise Invalid('name artifacts with --artifact, or pass --all for every artifact')
+    names = sorted(set(selected)) if selected else sorted(m['artifacts'])
     unknown = [n for n in names if n not in m['artifacts']]
     if unknown:
         raise Invalid(f'unknown artifacts: {unknown}')
-    for name in names:
-        a = m['artifacts'][name]
-        if not a['inputs']:
-            raise Invalid(f'{name}: declare inputs before stamping')
-        f = artifact_file(root, name)
-        if f is None:
-            raise Invalid(f'{name}: artifact file missing; generate it before stamping')
-        sources, rejected = collect(root, a['inputs'])
-        drop_manifest(sources, root, mpath)
-        if rejected:
-            raise Invalid(f'{name}: inputs contain rejected entries {rejected}')
-        fp, art = a['fingerprint'], hash_file(f)
-        if fp and fp['sources'] != sources and fp['artifact'] == art and not confirm_unchanged:
-            raise Invalid(f'{name}: sources changed but artifact is unchanged; refresh it, or pass '
-                          '--confirm-unchanged after verifying the content is still correct')
-        a['fingerprint'] = {'artifact': art, 'sources': sources}
-    validate_manifest(m)
-    write_atomic(mpath, m)
-    return {'ok': True, 'stamped': names}
+    return names
 
 
-def check(root, mpath):
-    m = validate_manifest(load_json(mpath))
-    all_inputs = sorted({p for a in m['artifacts'].values() for p in a['inputs']})
-    files, rejected = collect(root, all_inputs)
+def uncovered(name, inputs, all_files):
+    """Relevant files (by name category) that a standard artifact's inputs do not cover."""
+    cats = RELEVANT.get(name)
+    if not cats or '.' in inputs:
+        return []
+    return sorted(f for f in all_files if classify(f) & cats and not any(matches(f, p) for p in inputs))
+
+
+def repo_files(root, mpath):
+    files, _ = collect(root, ['.'])
     drop_manifest(files, root, mpath)
+    return files
+
+
+def observe(root, mpath, name, a, all_files, artifacts):
+    if not a['inputs']:
+        raise Invalid(f'{name}: declare inputs first')
+    sources, rejected = collect(root, a['inputs'])
+    drop_manifest(sources, root, mpath, artifacts)
+    if rejected:
+        raise Invalid(f'{name}: inputs contain rejected entries {rejected}')
+    return {'sources': sources, 'uncovered': uncovered(name, a['inputs'], all_files)}
+
+
+def capture(root, mpath, selected, all_artifacts, out):
+    """Record the sources an agent is about to read, before it generates context."""
+    m = validate_manifest(load_json(mpath))
+    names = select(m, selected, all_artifacts)
+    all_files = repo_files(root, mpath)
+    arts = {}
+    since = {}
+    for n in names:
+        a = m['artifacts'][n]
+        f = artifact_file(root, n)
+        arts[n] = {'inputs': sorted(a['inputs']), 'artifact': hash_file(f) if f else None,
+                   **observe(root, mpath, n, a, all_files, m['artifacts'])}
+        fp = a['fingerprint']
+        since[n] = diff_sources(fp['sources'], arts[n]['sources']) if fp else 'never_stamped: read all inputs'
+    body = {'version': VERSION, 'artifacts': arts}
+    result = {**body, 'capture_id': digest(canonical(body))}
+    with out.open('x', encoding='utf-8') as f:
+        json.dump(result, f, indent=2, sort_keys=True)
+        f.write('\n')
+    return {'ok': True, 'capture': str(out), 'capture_id': result['capture_id'], 'artifacts': names,
+            'changes_since_stamp': since}
+
+
+def load_capture(path):
+    c = load_json(path)
+    if not isinstance(c, dict) or set(c) != {'version', 'artifacts', 'capture_id'} or c['version'] != VERSION:
+        raise Invalid('capture must come from `context.py capture`')
+    if digest(canonical({'version': c['version'], 'artifacts': c['artifacts']})) != c['capture_id']:
+        raise Invalid('capture_id mismatch (edited or corrupted; checksum, not signature)')
+    if not isinstance(c['artifacts'], dict) or any(
+            not isinstance(v, dict) or set(v) != {'inputs', 'artifact', 'sources', 'uncovered'} for v in c['artifacts'].values()):
+        raise Invalid('invalid capture artifacts')
+    return c
+
+
+@contextlib.contextmanager
+def manifest_lock(mpath):
+    """Exclusive lock file next to the manifest; never broken automatically."""
+    lock = mpath.with_name('.' + mpath.name + '.lock.tmp')
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise Invalid(f'manifest is locked by another session: {lock}; delete it only if no stamp is running')
+    os.close(fd)
+    try:
+        yield
+    finally:
+        os.unlink(lock)
+
+
+def stamp(root, mpath, selected, confirm_unchanged=False, all_artifacts=False, capture_path=None,
+          accept_uncovered=False):
+    if capture_path is None:
+        raise Invalid('stamp needs --capture from `context.py capture` taken before generation')
+    cap = load_capture(capture_path)
+    with manifest_lock(mpath):
+        raw = mpath.read_bytes()
+        m = validate_manifest(load_json(mpath))  # reloaded under the lock: no lost updates
+        names = select(m, selected, all_artifacts)
+        all_files = repo_files(root, mpath)
+        for name in names:
+            a = m['artifacts'][name]
+            c = cap['artifacts'].get(name)
+            if c is None:
+                raise Invalid(f'{name}: not in capture; capture it before generating')
+            if sorted(a['inputs']) != c['inputs']:
+                raise Invalid(f'{name}: inputs changed since capture; capture again, then regenerate')
+            f = artifact_file(root, name)
+            if f is None:
+                raise Invalid(f'{name}: artifact file missing; generate it before stamping')
+            now = observe(root, mpath, name, a, all_files, m['artifacts'])
+            if now != {'sources': c['sources'], 'uncovered': c['uncovered']}:
+                changed = diff_sources(c['sources'], now['sources'])
+                raise Invalid(f'{name}: sources changed after capture (during generation) {changed}; '
+                              'capture again and regenerate')
+            fp, art = a['fingerprint'], hash_file(f)
+            moved = not fp or fp['sources'] != now['sources'] or fp.get('uncovered', []) != now['uncovered']
+            noop = fp and not moved and art == fp['artifact']
+            # User-owned artifacts are attested by their owner, not regenerated.
+            untouched = art == c['artifact'] or (moved and fp and art == fp['artifact'])
+            attested_by_owner = a['owner'] == 'user' and not fp  # first stamp of preserved user content
+            if untouched and not noop and not attested_by_owner and not confirm_unchanged:
+                raise Invalid(f'{name}: artifact was not regenerated after capture (its sources or bytes differ '
+                              'from the last stamp); capture before generating, or pass --confirm-unchanged '
+                              'after verifying the content is still correct')
+            narrowed = name in WHOLE_REPO and '.' not in a['inputs'] and (
+                not fp or 'uncovered' not in fp or any(not any(matches(x, q) for q in a['inputs']) for x in fp['sources']))
+            if narrowed and not accept_uncovered:
+                raise Invalid(f'{name}: inputs are narrower than the whole repository, so owner code or tests outside '
+                              'them are not tracked; verify the narrowed inputs, then pass --accept-uncovered')
+            newly = sorted(set(now['uncovered']) - set(fp.get('uncovered', []) if fp else []))
+            if newly and not accept_uncovered:
+                raise Invalid(f'{name}: inputs do not cover relevant files {newly}; add them to inputs, or pass '
+                              '--accept-uncovered to record a deliberate exclusion (their later edits are not tracked)')
+            a['fingerprint'] = {'artifact': art, **now}
+        validate_manifest(m)
+        if mpath.read_bytes() != raw:  # an unlocked direct edit landed meanwhile: do not overwrite it
+            raise Invalid('manifest changed during stamp by an unlocked edit; review it and stamp again')
+        write_atomic(mpath, m)
+    return {'ok': True, 'stamped': names, 'capture_id': cap['capture_id']}
+
+
+def check(root, mpath, partial=False):
+    m = validate_manifest(load_json(mpath))
+    missing = [] if partial else sorted(set(ARTIFACTS) - set(m['artifacts']))
+    all_inputs = sorted({p for a in m['artifacts'].values() for p in a['inputs']} | {'.'})
+    files, rejected = collect(root, all_inputs)
+    drop_manifest(files, root, mpath, m['artifacts'])
     report = {}
     union = {k: set() for k in ('modified', 'added', 'deleted', 'renamed')}
     for name, a in sorted(m['artifacts'].items()):
         current = {k: v for k, v in files.items() if any(matches(k, p) for p in a['inputs'])}
-        fp, reasons, changes = a['fingerprint'], [], None
+        fp, reasons, changes, new_unc = a['fingerprint'], [], None, []
         f = artifact_file(root, name)
         if fp is None:
             reasons.append('never_stamped')
         else:
             changes = diff_sources(fp['sources'], current)
+            if any(not any(matches(src, q) for q in a['inputs']) for src in fp['sources']):
+                reasons.append('inputs_changed')  # inputs edited after the last stamp
             if has_changes(changes):
                 reasons.append('sources_changed')
                 for k, v in changes.items():
                     union[k].update((x['from'], x['to']) if k == 'renamed' else x for x in v)
+            new_unc = sorted(set(uncovered(name, a['inputs'], files)) - set(fp.get('uncovered', [])))
+            if new_unc:
+                reasons.append('new_relevant_sources')
+            if name in WHOLE_REPO and '.' not in a['inputs'] and 'uncovered' not in fp:
+                reasons.append('dependencies_unreviewed')  # stamped before owner code/tests were required
             if f is None:
                 reasons.append('artifact_missing')
             elif hash_file(f) != fp['artifact']:
@@ -582,16 +776,21 @@ def check(root, mpath):
         if f is None and 'artifact_missing' not in reasons:
             reasons.append('artifact_missing')
         stale = [r for r in reasons if not (r == 'artifact_edited' and a['owner'] == 'user')]
-        report[name] = {'status': 'stale' if stale else 'fresh', 'owner': a['owner'], 'reasons': reasons,
-                        'changes': changes}
+        source_stale = [r for r in reasons if r not in ('artifact_edited', 'artifact_missing')]
+        report[name] = {'status': 'stale' if stale else 'fresh', 'sources_fresh': not source_stale,
+                        'owner': a['owner'], 'reasons': reasons,
+                        'changes': changes, 'new_relevant_sources': new_unc}
     changes = {k: sorted(v) for k, v in union.items()}
     changes['renamed'] = [{'from': f, 'to': t} for f, t in changes['renamed']]
     stale = sorted(n for n, r in report.items() if r['status'] == 'stale')
     unowned = sorted(f for f in changes['added'] + [r['to'] for r in changes['renamed']]
                      if not any(i != '.' and matches(f, i) for a in m['artifacts'].values() for i in a['inputs']))
-    return {'ok': True, 'fresh': not stale, 'stale_artifacts': stale, 'changes': changes,
+    return {'ok': True, 'fresh': not stale and not missing, 'stale_artifacts': stale, 'changes': changes,
+            'structure_valid': True, 'complete': not missing, 'missing_artifacts': missing,
+            'sources_fresh': all(r['sources_fresh'] for r in report.values()), 'semantics': 'not_checked',
             'rejected': rejected, 'artifacts': report, 'unowned_additions': unowned,
-            'full_sync_required': all(a['fingerprint'] is None for a in m['artifacts'].values())}
+            'full_sync_required': bool(missing) or all(a['fingerprint'] is None for a in m['artifacts'].values()),
+            'note': 'fresh means complete and source fingerprints match; artifact content is not verified'}
 
 
 def affected(root, mpath, paths):
@@ -628,41 +827,137 @@ def find_secrets(obj, where='$'):
     return hits
 
 
-def validate_handoff(h):
+def validate_fingerprint(fp, label):
+    keys = {'repository', 'paths', 'files', 'rejected', 'context_manifest', 'fingerprint_id'}
+    if not isinstance(fp, dict) or not keys <= set(fp):
+        raise Invalid(f'{label} must come from `context.py fingerprint`')
+    if not (isinstance(fp['paths'], list) and isinstance(fp['repository'], dict) and isinstance(fp['files'], dict)
+            and isinstance(fp['rejected'], list) and all(isinstance(v, str) for v in fp['files'].values())
+            and (fp['context_manifest'] is None or isinstance(fp['context_manifest'], str))):
+        raise Invalid(f'{label} fields have invalid types')
+    for p in fp['paths']:
+        check_rel(p, allow_glob=True, allow_root=True)
+    body = {k: v for k, v in fp.items() if k != 'fingerprint_id'}
+    if digest(canonical(body)) != fp['fingerprint_id']:
+        raise Invalid(f'{label} fingerprint_id mismatch (edited or corrupted; checksum, not signature)')
+
+
+def str_list(value, label, required=True):
+    if value is None and not required:
+        return
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+        raise Invalid(f'handoff {label} must be a list of non-empty strings')
+
+
+def uncovered_scope(scope, paths):
+    """Scope entries not provably covered: a literal must lie under a literal or equal path; a glob must be
+    repeated exactly."""
+    if '.' in paths:
+        return []
+    return [x for x in scope if not any(
+        x == q or (literal_base(x) == x and literal_base(q) == q and matches(x, q)) for q in paths)]
+
+
+def validate_handoff(h, path=None):
+    """Structural contract for execution state. Handoffs carry state, not authority."""
     if not isinstance(h, dict) or h.get('version') != VERSION:
         raise Invalid('handoff must be an object with version 1')
     for k in ('run_id', 'task', 'next_action'):
         if not isinstance(h.get(k), str) or not h[k].strip():
             raise Invalid(f'handoff field {k} must be a non-empty string')
-    fp = h.get('fingerprint')
-    if not isinstance(fp, dict) or not {'repository', 'paths', 'files', 'context_manifest', 'fingerprint_id'} <= set(fp):
-        raise Invalid('handoff fingerprint must come from `context.py fingerprint`')
-    if not (isinstance(fp['paths'], list) and isinstance(fp['repository'], dict) and isinstance(fp['files'], dict)
-            and all(isinstance(v, str) for v in fp['files'].values())
-            and (fp['context_manifest'] is None or isinstance(fp['context_manifest'], str))):
-        raise Invalid('fingerprint fields have invalid types')
-    for p in fp['paths']:
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', h['run_id']):
+        raise Invalid('run_id may contain only letters, digits, dot, underscore and hyphen')
+    if path is not None and path.parent.parent.name == '.agent-runs' and path.parent.name != h['run_id']:
+        raise Invalid(f'run_id {h["run_id"]} does not match run directory {path.parent.name}')
+    validate_fingerprint(h.get('fingerprint'), 'handoff fingerprint')
+    scope = h.get('scope')
+    if not isinstance(scope, dict):
+        raise Invalid('handoff scope must be an object with approved_paths and non_goals')
+    str_list(scope.get('approved_paths'), 'scope.approved_paths')
+    if not scope['approved_paths']:
+        raise Invalid('handoff scope.approved_paths must not be empty')
+    for p in scope['approved_paths']:
         check_rel(p, allow_glob=True, allow_root=True)
-    body = {k: v for k, v in fp.items() if k != 'fingerprint_id'}
-    if digest(canonical(body)) != fp['fingerprint_id']:
-        raise Invalid('fingerprint_id does not match recorded fingerprint (edited or corrupted; checksum, not signature)')
-    if not isinstance(h.get('verification', []), list):
-        raise Invalid('verification must be a list')
-    for item in h.get('verification', []):
+    fp_paths = h['fingerprint']['paths']
+    gaps = uncovered_scope(scope['approved_paths'], fp_paths)
+    if gaps:
+        raise Invalid(f'handoff fingerprint does not cover approved scope {gaps}; fingerprint with those --paths')
+    str_list(scope.get('non_goals'), 'scope.non_goals')
+    str_list(h.get('requirements'), 'requirements')
+    tasks = h.get('tasks')
+    if not isinstance(tasks, dict) or set(tasks) != {'completed', 'pending', 'blocked'}:
+        raise Invalid('handoff tasks needs exactly completed, pending, blocked')
+    seen = []
+    for k in ('completed', 'pending', 'blocked'):
+        str_list(tasks[k], f'tasks.{k}')
+        seen += tasks[k]
+    if len(seen) != len(set(seen)):
+        raise Invalid('a task appears in more than one of completed, pending, blocked')
+    findings = h.get('findings')
+    if not isinstance(findings, list) or any(
+            not isinstance(f, dict) or not isinstance(f.get('id'), str) or not f['id'].strip()
+            or f.get('status') not in FINDING_STATUS for f in findings):
+        raise Invalid(f'handoff findings must be objects with id and status in {FINDING_STATUS}')
+    budget = h.get('budget')
+    if not isinstance(budget, dict) or not budget or any(isinstance(v, (dict, list)) for v in budget.values()):
+        raise Invalid('handoff budget must be an object of scalar or null limits (unknown stays null)')
+    str_list(h.get('assumptions'), 'assumptions', required=False)
+    str_list(h.get('decisions_pending'), 'decisions_pending', required=False)
+    verification = h.get('verification')
+    if not isinstance(verification, list):
+        raise Invalid('handoff verification must be a list')
+    for item in verification:
         if not isinstance(item, dict) or item.get('status') not in VERIFY_STATUS:
             raise Invalid(f'verification status must be one of {VERIFY_STATUS}')
-        if item.get('evidence_sha256') is not None:
-            if not isinstance(item.get('evidence'), str) or not re.fullmatch(r'[0-9a-f]{64}', str(item['evidence_sha256'])):
-                raise Invalid('evidence_sha256 needs a 64-hex hash and an evidence path')
+        if not isinstance(item.get('command'), str) or not item['command'].strip():
+            raise Invalid('verification command must be a non-empty string')
+        if item.get('exit_code') is not None and type(item['exit_code']) is not int:
+            raise Invalid('verification exit_code must be an integer or null')
+        if item['status'] == 'pass' and item.get('exit_code') != 0:
+            raise Invalid('a pass result needs exit_code 0')
+        if item['status'] == 'fail' and item.get('exit_code') == 0:
+            raise Invalid('a fail result cannot have exit_code 0')
+        if item.get('evidence') is not None:
+            if not isinstance(item['evidence'], str):
+                raise Invalid('verification evidence must be a path or null')
             check_rel(item['evidence'])
+        sha = item.get('evidence_sha256')
+        if sha is not None and not (isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha)):
+            raise Invalid('evidence_sha256 must be a 64-hex hash or null')
+        if item.get('gate_fingerprint') is not None:
+            validate_fingerprint(item['gate_fingerprint'], 'gate_fingerprint')
     secrets = find_secrets(h)
     if secrets:
         raise Invalid(f'handoff appears to contain credentials at {secrets}; remove them')
     return h
 
 
+def claim(root, item, scope):
+    """Is a recorded pass still backed by unchanged evidence and unchanged gate inputs?"""
+    missing = [k for k in ('evidence', 'evidence_sha256', 'gate_fingerprint') if item.get(k) is None]
+    if missing:
+        return 'unsupported', f'missing {missing}'
+    ev = resolve_base(root, item['evidence'])
+    if ev is None or not ev.is_file():
+        return 'unsupported', 'evidence log missing'
+    if hash_file(ev) != item['evidence_sha256']:
+        return 'unsupported', 'evidence log changed'
+    gate = item['gate_fingerprint']
+    if not gate['paths']:
+        return 'unsupported', 'gate_fingerprint has no --paths, so gate inputs are unknown'
+    gaps = uncovered_scope(scope, gate['paths'])
+    if gaps:
+        return 'unsupported', f'gate_fingerprint does not cover approved scope {gaps}'
+    now = fingerprint(root, gate['paths'])
+    if gate['repository'].get('head') != now['repository'].get('head'):
+        return 'stale', 'HEAD changed since the gate ran'
+    if gate['files'] != now['files'] or now['rejected']:
+        return 'stale', f'gate inputs changed {diff_sources(gate["files"], now["files"])}'
+    return 'supported', 'evidence log and gate inputs unchanged'
+
+
 def handoff_check(root, hpath):
-    h = validate_handoff(load_json(hpath))
+    h = validate_handoff(load_json(hpath), hpath.resolve())
     old = h['fingerprint']
     new = fingerprint(root, old['paths'])
     ro, rn = old['repository'], new['repository']
@@ -682,19 +977,17 @@ def handoff_check(root, hpath):
         reasons.append('context_changed')
     if new['rejected'] or old.get('rejected'):
         reasons.append('rejected_entries')  # links inside scope: coverage incomplete
-    for item in h.get('verification', []):
-        if item.get('evidence_sha256') is None:
-            continue
-        ev = resolve_base(root, item['evidence'])
-        if ev is None or not ev.is_file():
-            reasons.append('evidence_missing')
-        elif hash_file(ev) != item['evidence_sha256']:
-            reasons.append('evidence_changed')
-    claims = [v for v in h.get('verification', []) if v.get('status') == 'pass']
+    claims = []
+    for item in h['verification']:
+        if item['status'] == 'pass':
+            status, detail = claim(root, item, h['scope']['approved_paths'])
+            claims.append({'command': item['command'], 'claim': status, 'detail': detail})
     return {'ok': True, 'current': not reasons, 'reasons': reasons, 'changes': changes,
             'head': {'recorded': ro.get('head'), 'current': rn.get('head')},
-            'revalidate': bool(reasons), 'recorded_pass_claims': len(claims),
-            'note': 'Recorded results are claims; rerun gates whose inputs changed. Completion claims are not evidence.'}
+            'revalidate': bool(reasons) or any(c['claim'] != 'supported' for c in claims),
+            'claims': claims, 'completed_tasks': h['tasks']['completed'],
+            'note': ('current describes repository state only. Completed tasks and pass results are claims; '
+                     'a supported claim still needs its log to show the command and exit status.')}
 
 
 # ---------------------------------------------------------------- CLI
@@ -707,7 +1000,8 @@ def main(argv=None):
         'fingerprint': 'repository identity, worktree fingerprint and optional scoped file hashes',
         'init': 'create a seeded manifest; never overwrites',
         'validate': 'validate manifest structure and paths',
-        'stamp': 'record verified source and artifact hashes after context is written',
+        'capture': 'record the sources of artifacts before generating them',
+        'stamp': 'record source and artifact hashes after generation; requires a matching capture',
         'check': 'report fresh/stale artifacts and modified/added/deleted/renamed sources',
         'affected': 'map changed paths to context artifacts through recorded inputs',
         'handoff-check': 'validate a session handoff and detect stale repository state',
@@ -715,16 +1009,25 @@ def main(argv=None):
     for name, help_ in cmds.items():
         p = sp.add_parser(name, help=help_)
         p.add_argument('--root', type=Path, default=Path('.'))
-        if name in ('init', 'validate', 'stamp', 'check', 'affected'):
+        if name in ('init', 'validate', 'capture', 'stamp', 'check', 'affected'):
             p.add_argument('--manifest', default=MANIFEST)
         if name == 'fingerprint':
             p.add_argument('--paths', nargs='*', default=[])
             p.add_argument('--out', type=Path)
         if name == 'init':
             p.add_argument('--mode', choices=MODES)
-        if name == 'stamp':
+        if name in ('capture', 'stamp'):
             p.add_argument('--artifact', action='append', default=[])
-            p.add_argument('--all', action='store_true', help='attest every artifact was regenerated from current sources')
+            p.add_argument('--all', action='store_true', help='every artifact in the manifest')
+        if name == 'capture':
+            p.add_argument('--out', type=Path, required=True)
+        if name == 'check':
+            p.add_argument('--allow-partial', action='store_true',
+                           help='accept a scoped manifest without every standard artifact')
+        if name == 'stamp':
+            p.add_argument('--capture', type=Path, required=True, help='capture taken before generation')
+            p.add_argument('--accept-uncovered', action='store_true',
+                           help='record relevant files deliberately left out of an artifact\'s inputs')
             p.add_argument('--confirm-unchanged', action='store_true',
                            help='allow stamping artifacts whose content did not change although sources did')
         if name == 'affected':
@@ -751,9 +1054,12 @@ def main(argv=None):
             validate_manifest(load_json(manifest_path(root, a.manifest)))
             result = {'ok': True}
         elif a.cmd == 'stamp':
-            result = stamp(root, manifest_path(root, a.manifest), a.artifact, a.confirm_unchanged, a.all)
+            result = stamp(root, manifest_path(root, a.manifest), a.artifact, a.confirm_unchanged, a.all, a.capture,
+                           a.accept_uncovered)
+        elif a.cmd == 'capture':
+            result = capture(root, manifest_path(root, a.manifest), a.artifact, a.all, a.out)
         elif a.cmd == 'check':
-            result = check(root, manifest_path(root, a.manifest))
+            result = check(root, manifest_path(root, a.manifest), a.allow_partial)
             code = 0 if result['fresh'] else 1
         elif a.cmd == 'affected':
             result = affected(root, manifest_path(root, a.manifest), a.paths)

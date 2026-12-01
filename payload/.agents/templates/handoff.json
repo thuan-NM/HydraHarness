@@ -4,15 +4,15 @@
   "task": "Epic/task ID and one-line objective",
   "provider": null,
   "fingerprint": "REPLACE with the full object from: python .agents/scripts/context.py fingerprint --root . --paths <scope> --out .agent-runs/<run-id>/fingerprint.json",
-  "scope": {"approved_paths": [], "non_goals": []},
+  "scope": {"approved_paths": ["REPLACE-with-approved-path"], "non_goals": []},
   "requirements": [],
   "tasks": {"completed": [], "pending": [], "blocked": []},
   "modified_files": [],
   "diff_refs": [".agent-runs/<run-id>/worktree.diff (approved scope only, reviewed for secrets)"],
   "verification": [
-    {"command": "exact command", "exit_code": null, "status": "not_run", "evidence": ".agent-runs/<run-id>/<log>", "evidence_sha256": null, "input_fingerprint": null}
+    {"command": "exact command", "exit_code": null, "status": "not_run", "evidence": ".agent-runs/<run-id>/<log>", "evidence_sha256": null, "gate_fingerprint": null}
   ],
-  "findings": [],
+  "findings": [{"id": "EXAMPLE-1", "status": "OPEN"}],
   "rulings": [],
   "budget": {"runtime_remaining": null, "retries_remaining": null, "usage_remaining": null},
   "assumptions": [],
