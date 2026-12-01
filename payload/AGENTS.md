@@ -1,4 +1,4 @@
-# Project engineering contract — HydraHarness
+# Project engineering contract — Lardva
 
 Canonical shared instructions for all providers. Read `.agents/PROJECT.md` first and applicable nested repository rules. Read `.agents/POLICY.md` before orchestration. Read only the skills needed by the task, not every skill at once. Canonical skills live in `.agents/skills/<name>/SKILL.md` for every provider; `.claude/skills` holds discovery shims only. If a provider does not discover them natively, read the named file directly.
 
