@@ -904,6 +904,17 @@ class CrossReviewRegressionTests(Repo):
         self.assertEqual(self.cli('check')[1]['artifacts'][name]['status'], 'fresh')
         self.assertEqual(self.manifest()['artifacts'][name]['fingerprint']['inputs'], ['docs', 'src', 'tests'])
 
+    def test_r5_cx01_pre_round5_fingerprint_narrowed_needs_review(self):
+        name = self.CTX + 'business-invariants.md'
+        self.manifest(lambda m: m['artifacts'][name]['fingerprint'].pop('inputs'))  # fingerprint from before inputs were recorded
+        self.manifest(lambda m: m['artifacts'][name].__setitem__('inputs', ['docs', 'src', 'tests']))
+        code, chk = self.cli('check')
+        self.assertEqual((code, chk['artifacts'][name]['status']), (1, 'stale'))
+        self.assertIn('dependencies_unreviewed', chk['artifacts'][name]['reasons'])
+        self.assertEqual(self.regen('--artifact', name)[0], 2)
+        self.assertEqual(self.regen('--artifact', name, stamp_args=['--accept-uncovered'])[0], 0)
+        self.assertEqual(self.cli('check')[1]['artifacts'][name]['status'], 'fresh')
+
     def test_r4_cl01_owner_edit_of_user_artifact_needs_no_flag(self):
         name = '.agents/PROJECT.md'
         self.write('AGENTS.md', 'changed instructions\n')

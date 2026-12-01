@@ -770,7 +770,7 @@ def check(root, mpath, partial=False):
             new_unc = sorted(set(uncovered(name, a['inputs'], files)) - set(fp.get('uncovered', [])))
             if new_unc:
                 reasons.append('new_relevant_sources')
-            if name in WHOLE_REPO and '.' not in a['inputs'] and 'uncovered' not in fp:
+            if name in WHOLE_REPO and '.' not in a['inputs'] and ('uncovered' not in fp or 'inputs' not in fp):
                 reasons.append('dependencies_unreviewed')  # stamped before owner code/tests were required
             if f is None:
                 reasons.append('artifact_missing')
