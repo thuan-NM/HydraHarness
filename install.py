@@ -30,5 +30,5 @@ def main():
     existing=ignore.read_text(encoding='utf-8') if ignore.exists() else ''
     if rule not in existing.splitlines():
         with ignore.open('a',encoding='utf-8') as f: f.write(('\n' if existing and not existing.endswith('\n') else '')+rule+'\n')
-    print('Installed. Fill .agents/PROJECT.md; restart agent sessions. No provider installed or executed.'); return 0
+    print('Installed. Restart agent sessions, then run context-sync (or fill .agents/PROJECT.md). No provider installed or executed.'); return 0
 if __name__=='__main__': sys.exit(main())
