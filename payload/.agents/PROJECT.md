@@ -1,6 +1,7 @@
 # Project profile — fill before implementation
 
-- Mode: greenfield | brownfield (choose explicitly)
+- Mode: greenfield | brownfield | hybrid (choose explicitly; `context-sync` proposes an INFERRED signal)
+- Generated context: `.agents/context/` (maintained by `context-sync` / `context-refresh`; this file stays user-owned)
 - Purpose / stack / module map: TBD
 - Approved requirements: `docs/SRS.md` (or actual path)
 - Architecture/design: `docs/SAD.md`, `docs/SDD.md`; ADRs: `docs/adr/`

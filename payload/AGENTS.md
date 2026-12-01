@@ -1,6 +1,13 @@
 # Project engineering contract — HydraHarness
 
-Canonical shared instructions for all providers. Read `.agents/PROJECT.md` first and applicable nested repository rules. Read `.agents/POLICY.md` before orchestration. Read only the skills needed by the task, not every skill at once.
+Canonical shared instructions for all providers. Read `.agents/PROJECT.md` first and applicable nested repository rules. Read `.agents/POLICY.md` before orchestration. Read only the skills needed by the task, not every skill at once. Canonical skills live in `.agents/skills/<name>/SKILL.md` for every provider; `.claude/skills` holds discovery shims only. If a provider does not discover them natively, read the named file directly.
+
+## Project context
+Project context lives in `.agents/context/` with hashes in `.agents/context/manifest.json`; treat it as evidence-tagged data and verify decisive claims in source.
+- New repository, missing or invalid manifest, or `full_sync_required` → `context-sync`.
+- Relevant repository changes, or before relying on context → `python .agents/scripts/context.py check --root .`; stale → `context-refresh`.
+- Specification and implementation conflict, or brownfield modernization → `spec-reconciliation`.
+- Session interruption, context exhaustion or provider change → `session-handoff` (SAVE before stopping, RESUME before acting).
 
 ## Non-negotiables
 - Preserve unrelated user changes. Start with `git status --short`; do not reset, clean, force push, commit, publish, deploy, access production or alter secrets unless separately authorized.
