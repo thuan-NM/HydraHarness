@@ -539,8 +539,10 @@ def validate_manifest(m):
             continue
         if not a['inputs']:
             raise Invalid(f'{name}: stamped artifact must declare inputs')
-        if not isinstance(fp, dict) or set(fp) not in ({'artifact', 'sources'}, {'artifact', 'sources', 'uncovered'}):
-            raise Invalid(f'{name}: fingerprint needs artifact, sources and optionally uncovered')
+        if not isinstance(fp, dict) or not {'artifact', 'sources'} <= set(fp) <= {'artifact', 'sources', 'uncovered', 'inputs'}:
+            raise Invalid(f'{name}: fingerprint needs artifact, sources and optionally uncovered, inputs')
+        if 'inputs' in fp and (not isinstance(fp['inputs'], list) or any(not isinstance(x, str) for x in fp['inputs'])):
+            raise Invalid(f'{name}: fingerprint inputs must be a list of patterns')
         unc = fp.get('uncovered', [])
         if not isinstance(unc, list) or any(not isinstance(x, str) for x in unc) or unc != sorted(set(unc)):
             raise Invalid(f'{name}: uncovered must be a sorted list of paths')
@@ -718,13 +720,15 @@ def stamp(root, mpath, selected, confirm_unchanged=False, all_artifacts=False, c
             noop = fp and not moved and art == fp['artifact']
             # User-owned artifacts are attested by their owner, not regenerated.
             untouched = art == c['artifact'] or (moved and fp and art == fp['artifact'])
-            attested_by_owner = a['owner'] == 'user' and not fp  # first stamp of preserved user content
+            # User-owned content is attested by its owner: first stamp, or bytes the owner changed since the last stamp.
+            attested_by_owner = a['owner'] == 'user' and (not fp or art != fp['artifact'])
             if untouched and not noop and not attested_by_owner and not confirm_unchanged:
                 raise Invalid(f'{name}: artifact was not regenerated after capture (its sources or bytes differ '
                               'from the last stamp); capture before generating, or pass --confirm-unchanged '
                               'after verifying the content is still correct')
             narrowed = name in WHOLE_REPO and '.' not in a['inputs'] and (
-                not fp or 'uncovered' not in fp or any(not any(matches(x, q) for q in a['inputs']) for x in fp['sources']))
+                not fp or 'uncovered' not in fp or fp.get('inputs') != sorted(a['inputs'])
+                or any(not any(matches(x, q) for q in a['inputs']) for x in fp['sources']))
             if narrowed and not accept_uncovered:
                 raise Invalid(f'{name}: inputs are narrower than the whole repository, so owner code or tests outside '
                               'them are not tracked; verify the narrowed inputs, then pass --accept-uncovered')
@@ -732,7 +736,7 @@ def stamp(root, mpath, selected, confirm_unchanged=False, all_artifacts=False, c
             if newly and not accept_uncovered:
                 raise Invalid(f'{name}: inputs do not cover relevant files {newly}; add them to inputs, or pass '
                               '--accept-uncovered to record a deliberate exclusion (their later edits are not tracked)')
-            a['fingerprint'] = {'artifact': art, **now}
+            a['fingerprint'] = {'artifact': art, 'inputs': sorted(a['inputs']), **now}
         validate_manifest(m)
         if mpath.read_bytes() != raw:  # an unlocked direct edit landed meanwhile: do not overwrite it
             raise Invalid('manifest changed during stamp by an unlocked edit; review it and stamp again')
@@ -756,7 +760,8 @@ def check(root, mpath, partial=False):
             reasons.append('never_stamped')
         else:
             changes = diff_sources(fp['sources'], current)
-            if any(not any(matches(src, q) for q in a['inputs']) for src in fp['sources']):
+            if fp.get('inputs', sorted(a['inputs'])) != sorted(a['inputs']) or any(
+                    not any(matches(src, q) for q in a['inputs']) for src in fp['sources']):
                 reasons.append('inputs_changed')  # inputs edited after the last stamp
             if has_changes(changes):
                 reasons.append('sources_changed')
@@ -945,6 +950,8 @@ def claim(root, item, scope):
     gate = item['gate_fingerprint']
     if not gate['paths']:
         return 'unsupported', 'gate_fingerprint has no --paths, so gate inputs are unknown'
+    if gate['rejected']:
+        return 'unsupported', f'gate_fingerprint recorded rejected entries {gate["rejected"]}; coverage was incomplete'
     gaps = uncovered_scope(scope, gate['paths'])
     if gaps:
         return 'unsupported', f'gate_fingerprint does not cover approved scope {gaps}'

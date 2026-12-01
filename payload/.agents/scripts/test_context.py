@@ -895,6 +895,23 @@ class CrossReviewRegressionTests(Repo):
         self.assertIn('--accept-uncovered', out['error'])
         self.assertIn('dependencies_unreviewed', self.cli('check')[1]['artifacts'][name]['reasons'])
 
+    def test_r4_cx01_narrowed_declaration_with_same_files_detected(self):
+        name = self.CTX + 'business-invariants.md'
+        self.manifest(lambda m: m['artifacts'][name].__setitem__('inputs', ['docs', 'src', 'tests']))
+        self.assertIn('inputs_changed', self.cli('check')[1]['artifacts'][name]['reasons'])
+        self.assertEqual(self.regen('--artifact', name)[0], 2)  # narrower than '.', needs a decision
+        self.assertEqual(self.regen('--artifact', name, stamp_args=['--accept-uncovered'])[0], 0)
+        self.assertEqual(self.cli('check')[1]['artifacts'][name]['status'], 'fresh')
+        self.assertEqual(self.manifest()['artifacts'][name]['fingerprint']['inputs'], ['docs', 'src', 'tests'])
+
+    def test_r4_cl01_owner_edit_of_user_artifact_needs_no_flag(self):
+        name = '.agents/PROJECT.md'
+        self.write('AGENTS.md', 'changed instructions\n')
+        cap = Path(tempfile.mkdtemp()) / 'cap.json'
+        self.assertEqual(self.cli('capture', '--artifact', name, '--out', str(cap))[0], 0)
+        self.write(name, 'owner updated the profile\n')
+        self.assertEqual(self.cli('stamp', '--artifact', name, '--capture', str(cap))[0], 0)
+
     def test_r3_cl01_user_owned_stale_restamp_needs_confirmation(self):
         self.write('AGENTS.md', 'changed instructions\n')
         name = '.agents/PROJECT.md'
@@ -1087,6 +1104,17 @@ class CrossReviewHandoffTests(Repo):
         out = self.check_h(verification=[item])[1]
         self.assertEqual(out['claims'][0]['claim'], 'unsupported')
         self.assertIn('does not cover', out['claims'][0]['detail'])
+
+    def test_r4_cx02_gate_with_recorded_rejections_unsupported(self):
+        log = self.write('.agent-runs/r1/t.log', 'ok exit 0\n')
+        gate = ctx.fingerprint(self.root, ['src'])
+        gate['rejected'] = [{'path': 'src/linkdir', 'reason': 'symlink not followed'}]
+        gate['fingerprint_id'] = ctx.digest(ctx.canonical({k: v for k, v in gate.items() if k != 'fingerprint_id'}))
+        item = {'command': 'pytest', 'status': 'pass', 'exit_code': 0, 'evidence': '.agent-runs/r1/t.log',
+                'evidence_sha256': ctx.hash_file(log), 'gate_fingerprint': gate}
+        claim = self.check_h(verification=[item])[1]['claims'][0]
+        self.assertEqual(claim['claim'], 'unsupported')
+        self.assertIn('rejected', claim['detail'])
 
     def test_cl02_gate_without_paths_unsupported(self):
         log = self.write('.agent-runs/r1/t.log', 'ok exit 0\n')
