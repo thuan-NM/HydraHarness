@@ -81,13 +81,20 @@ class Repo(unittest.TestCase):
     def regen(self, *sel, manifest=None, stamp_args=()):
         """Documented order: capture, then (re)generate the captured artifacts, then stamp with the capture."""
         mf = ['--manifest', manifest] if manifest else []
+        mpath = self.root / (manifest or ctx.MANIFEST)
+        owners = json.loads(mpath.read_text(encoding='utf-8'))['artifacts'] if mpath.is_file() else {}
+        names = owners if '--all' in sel else [sel[i + 1] for i, x in enumerate(sel) if x == '--artifact']
+        self.generation = getattr(self, 'generation', 0) + 1
+        user = [n for n in names if owners.get(n, {}).get('owner') == 'user']
+        for name in user:  # user-owned policy is settled before the generated artifacts read it
+            self.write(name, f'# {name} (generation {self.generation})\nVERIFIED: example\n')
         cap = Path(tempfile.mkdtemp()) / 'capture.json'
         code, out = self.cli('capture', *sel, *mf, '--out', str(cap))
         if code:
             return code, out
-        self.generation = getattr(self, 'generation', 0) + 1
         for name in json.loads(cap.read_text(encoding='utf-8'))['artifacts']:
-            self.write(name, f'# {name} (generation {self.generation})\nVERIFIED: example\n')
+            if name not in user:
+                self.write(name, f'# {name} (generation {self.generation})\nVERIFIED: example\n')
         return self.cli('stamp', *sel, *mf, '--capture', str(cap), *stamp_args)
 
     def generate(self):
@@ -208,8 +215,10 @@ class FreshnessTests(Repo):
         self.write('.agents/context/risk-map.md', 'hand edited\n')
         self.write('.agents/PROJECT.md', 'user policy edit\n')
         code, chk = self.cli('check')
-        self.assertEqual(chk['stale_artifacts'], ['.agents/context/risk-map.md'])  # artifacts are not sources
-        self.assertEqual(chk['artifacts']['.agents/context/codebase-map.md']['reasons'], [])
+        # Generated artifacts are not sources; the user-owned policy file is (init seeds it into every input).
+        self.assertEqual(chk['stale_artifacts'], sorted(set(ctx.ARTIFACTS) - {ctx.PROJECT}))
+        self.assertEqual(chk['changes']['modified'], ['.agents/PROJECT.md'])
+        self.assertEqual(chk['artifacts']['.agents/context/codebase-map.md']['reasons'], ['sources_changed'])
         self.assertEqual(chk['artifacts']['.agents/PROJECT.md']['status'], 'fresh')
         self.assertEqual(chk['artifacts']['.agents/PROJECT.md']['reasons'], ['artifact_edited'])
         (self.root / '.agents/context/risk-map.md').unlink()
@@ -715,15 +724,18 @@ class HardeningTests(Repo):
         self.assertEqual([p.name for p in (self.root / ctx.CONTEXT_DIR).glob('*.tmp')], [])
 
     def test_full_sync_capture_generate_stamp(self):
-        # Regenerating every artifact, including user-owned PROJECT.md, between capture and stamp is allowed:
-        # artifacts are outputs, never sources of each other.
+        # Generated artifacts are outputs, never sources, so all of them may be rewritten between capture and
+        # stamp. User-owned PROJECT.md is a source of the whole-repo artifacts: rewriting it after their capture
+        # is refused, because they were generated from the old policy.
         self.write('src/billing/charge.js', 'new behaviour\n')
         cap = Path(tempfile.mkdtemp()) / 'cap.json'
         self.assertEqual(self.cli('capture', '--all', '--out', str(cap))[0], 0)
         for name in json.loads((self.root / ctx.MANIFEST).read_text(encoding='utf-8'))['artifacts']:
             self.write(name, f'# {name} regenerated\n')
         code, out = self.cli('stamp', '--all', '--capture', str(cap))
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 2, out)
+        self.assertIn('.agents/PROJECT.md', out['error'])
+        self.assertEqual(self.generate()[0], 0)  # documented order: settle PROJECT.md, then capture the rest
         self.assertEqual(self.cli('check')[0], 0)
 
     def test_legacy_fingerprint_without_uncovered_still_valid(self):
@@ -1154,6 +1166,113 @@ class KitConsistencyTests(unittest.TestCase):
             self.assertEqual(self.frontmatter(shim), meta, name)
             self.assertEqual(meta['name'], name)
             self.assertIn(f'.agents/skills/{name}/SKILL.md', shim.read_text(encoding='utf-8'))
+
+
+class FinalRecheckTests(Repo):
+    """H-01: user-owned policy edits must invalidate dependents; H-02: scope must be fingerprintable."""
+    CTX = CrossReviewRegressionTests.CTX
+    manifest = CrossReviewRegressionTests.manifest
+
+    def setUp(self):
+        super().setUp()
+        self.write('AGENTS.md')
+        self.write('package.json', '{}\n')
+        self.write('src/billing/charge.js', 'charge once\n')
+        self.write('tests/charge.test.js', 'test\n')
+        self.write('docs/SRS.md', 'INV-1 charge once\n')
+        self.assertEqual(self.cli('init')[0], 0)
+        self.assertEqual(self.generate()[0], 0)
+
+    def test_h01_project_md_policy_edit_marks_dependents_stale(self):
+        self.write('.agents/PROJECT.md', 'High-risk domains: billing must charge exactly once per order\n')
+        out = self.cli('check')[1]
+        for name in ('risk-map.md', 'business-invariants.md', 'architecture.md'):
+            self.assertIn('sources_changed', out['artifacts'][self.CTX + name]['reasons'], name)
+        self.assertFalse(out['fresh'])
+        # Attesting the policy edit alone must not refresh artifacts generated from the old policy.
+        self.assertEqual(self.cli('stamp', '--artifact', '.agents/PROJECT.md')[0], 0)
+        self.assertIn(self.CTX + 'risk-map.md', self.cli('check')[1]['stale_artifacts'])
+        self.assertEqual(self.generate()[0], 0)
+        self.assertEqual(self.cli('check')[0], 0)
+
+    def test_h01_full_sync_settles_project_md_before_capturing_dependents(self):
+        self.write('src/billing/charge.js', 'charge once, v2\n')
+        self.write('.agents/PROJECT.md', 'filled: commands, stack\n')
+        self.assertEqual(self.cli('stamp', '--artifact', '.agents/PROJECT.md')[0], 0)
+        cap = Path(tempfile.mkdtemp()) / 'cap.json'
+        self.assertEqual(self.cli('capture', '--all', '--out', str(cap))[0], 0)
+        for name, a in self.manifest()['artifacts'].items():
+            if a['owner'] == 'generated':
+                self.write(name, f'# {name} regenerated\n')
+        self.assertEqual(self.cli('stamp', '--all', '--capture', str(cap))[0], 0)
+        self.assertEqual(self.cli('check')[0], 0)
+
+    def test_h01_project_md_commands_edit_marks_literal_input_artifacts_stale(self):
+        self.write('.agents/PROJECT.md', 'Commands: full test `npm test -- --ci`\n')
+        stale = self.cli('check')[1]['stale_artifacts']
+        for name in ('verification.md', 'conventions.md', 'spec-index.md'):
+            self.assertIn(self.CTX + name, stale)
+
+    def test_cx_r6_03_user_owned_context_policy_feeds_dependents(self):
+        conv, ver = self.CTX + 'conventions.md', self.CTX + 'verification.md'
+
+        def own(m):
+            m['artifacts'][conv]['owner'] = 'user'
+            m['artifacts'][ver]['inputs'].append(conv)  # explicit input naming the user-owned policy
+        self.manifest(own)
+        self.assertEqual(self.cli('validate')[0], 0)
+        self.assertEqual(self.generate()[0], 0)
+        self.assertEqual(self.cli('check')[0], 0)
+        self.write(conv, 'two reviewers required\n')
+        out = self.cli('check')[1]
+        for name in (self.CTX + 'risk-map.md', ver):  # whole-repo input and explicit input
+            self.assertIn('sources_changed', out['artifacts'][name]['reasons'], name)
+        self.assertNotIn('sources_changed', out['artifacts'][conv]['reasons'])  # never its own source
+        self.assertEqual(self.cli('stamp', '--artifact', conv)[0], 0)
+        self.assertIn(self.CTX + 'risk-map.md', self.cli('check')[1]['stale_artifacts'])
+        self.assertEqual(self.generate()[0], 0)
+        self.assertEqual(self.cli('check')[0], 0)
+
+    def test_cx_r7_01_user_owned_context_file_uses_same_inventory_for_uncovered(self):
+        extra = self.CTX + 'AGENTS.md'
+        self.write(extra, 'preserved user instructions\n')
+        self.manifest(lambda m: m['artifacts'].__setitem__(extra, {'owner': 'user', 'inputs': ['AGENTS.md'],
+                                                                   'fingerprint': None}))
+        self.assertEqual(self.regen('--all', stamp_args=['--accept-uncovered'])[0], 0)
+        code, out = self.cli('check')
+        self.assertEqual(code, 0, out['artifacts'])
+
+    def test_h01_project_md_with_whole_repo_input_is_not_its_own_source(self):
+        name = '.agents/PROJECT.md'
+        self.manifest(lambda m: m['artifacts'][name].__setitem__('inputs', ['.']))
+        self.write(name, 'owner edit\n')
+        self.assertEqual(self.cli('stamp', '--artifact', name, '--accept-uncovered')[0], 0)
+        self.assertNotIn('sources_changed', self.cli('check')[1]['artifacts'][name]['reasons'])
+
+    def test_h01_unstamped_project_md_edit_during_generation_rejected(self):
+        cap = Path(tempfile.mkdtemp()) / 'cap.json'
+        name = self.CTX + 'risk-map.md'
+        self.assertEqual(self.cli('capture', '--artifact', name, '--out', str(cap))[0], 0)
+        self.write(name, '# risk map from the old policy\n')
+        self.write('.agents/PROJECT.md', 'new policy written after the agent read the old one\n')
+        self.assertEqual(self.cli('stamp', '--artifact', name, '--capture', str(cap))[0], 2)
+
+    def test_h02_excluded_scope_entries_rejected(self):
+        self.write('dist/bundle.js', 'built\n')
+        self.write('config/credentials/settings.json', '{}\n')
+        scopes = [['dist/bundle.js'], ['src', '.env'], ['.agents/context/risk-map.md'], ['build/**'],
+                  ['config/credentials/settings.json']]  # CX-R6-02: the scan prunes the credentials directory
+        if os.path.normcase('A') == 'a':
+            scopes.append(['.agents/Context/risk-map.md'])  # CX-R6-02: case alias of the context directory
+        for scope in scopes:
+            h = {**HANDOFF, 'scope': {'approved_paths': scope, 'non_goals': []},
+                 'fingerprint': ctx.fingerprint(self.root, ['.'])}
+            path = self.root / '.agent-runs/r1/handoff.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(h), encoding='utf-8')
+            code, out = self.cli('handoff-check', '--handoff', str(path))
+            self.assertEqual(code, 2, (scope, out))
+            self.assertIn('not fingerprinted', out['error'])
 
 
 if __name__ == '__main__':

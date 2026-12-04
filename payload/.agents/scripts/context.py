@@ -24,6 +24,7 @@ VERSION = 1
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # Windows junction; Path.is_junction needs 3.12
 MANIFEST = '.agents/context/manifest.json'
 CONTEXT_DIR = '.agents/context'
+PROJECT = '.agents/PROJECT.md'
 OWNERS = ('generated', 'user')
 MODES = ('greenfield', 'brownfield', 'hybrid', 'unknown')
 VERIFY_STATUS = ('pass', 'fail', 'skipped', 'blocked', 'not_run')
@@ -496,8 +497,25 @@ def manifest_path(root, name):
     return root / name
 
 
+def outputs(artifacts, name=None):
+    """Generated artifacts are outputs, never sources; user-owned ones (PROJECT.md policies) feed the others."""
+    return [n for n, x in artifacts.items() if x['owner'] != 'user' or n == name]
+
+
+def policy_files(artifacts):
+    """User-owned artifacts inside the context directory: the scan never reads it, so they are added directly."""
+    return {n for n, x in artifacts.items() if x['owner'] == 'user' and excluded(n)}
+
+
+def add_policies(files, root, artifacts, patterns, skip=None):
+    for n in sorted(policy_files(artifacts) - {skip}):
+        f = artifact_file(root, n)
+        if f is not None and any(matches(n, p) for p in patterns):
+            files[n] = hash_file(f)
+
+
 def drop_manifest(files, root, mpath, artifacts=()):
-    """Remove the active manifest and the manifest's own artifacts (outputs, not inputs) from sources,
+    """Remove the active manifest and the given artifact paths from sources,
     matching case-insensitively where the OS does."""
     own = {os.path.normcase(mpath.relative_to(root).as_posix())} | {os.path.normcase(a) for a in artifacts}
     for k in [k for k in files if os.path.normcase(k) in own]:
@@ -520,6 +538,7 @@ def validate_manifest(m):
         raise Invalid('unsupported manifest version or mode')
     if not isinstance(m['artifacts'], dict) or not m['artifacts']:
         raise Invalid('artifacts must be a non-empty object')
+    user = {n for n, a in m['artifacts'].items() if isinstance(a, dict) and a.get('owner') == 'user'}
     for name, a in m['artifacts'].items():
         check_rel(name)
         if name == MANIFEST or excluded(name) not in (None, 'context artifact directory'):
@@ -532,7 +551,7 @@ def validate_manifest(m):
             raise Invalid(f'{name}: inputs must be a list')
         for p in a['inputs']:
             check_rel(p, allow_glob=True, allow_root=True)
-            if p != '.' and literal_base(p) == p and excluded(p):
+            if p != '.' and literal_base(p) == p and excluded(p) and p not in user:  # user-owned policy may be an input
                 raise Invalid(f'{name}: input {p} is excluded ({excluded(p)})')
         fp = a['fingerprint']
         if fp is None:
@@ -579,6 +598,8 @@ def init(root, out, mode):
             inputs |= CI_FILES | {d.rstrip('/') for d in CI_DIRS}
         if name in WHOLE_REPO or not inputs:
             inputs = {'.'}  # owner code unknown at init: conservative whole-repository dependency
+        elif owner == 'generated':
+            inputs.add(PROJECT)  # user-owned policy (commands, requirement paths, protected paths) feeds context
         artifacts[name] = {'owner': owner, 'inputs': sorted(inputs), 'fingerprint': None}
     m = {'version': VERSION, 'mode': mode or 'unknown', 'artifacts': artifacts}
     validate_manifest(m)
@@ -633,8 +654,9 @@ def repo_files(root, mpath):
 def observe(root, mpath, name, a, all_files, artifacts):
     if not a['inputs']:
         raise Invalid(f'{name}: declare inputs first')
-    sources, rejected = collect(root, a['inputs'])
-    drop_manifest(sources, root, mpath, artifacts)
+    sources, rejected = collect(root, [p for p in a['inputs'] if p not in policy_files(artifacts)])
+    add_policies(sources, root, artifacts, a['inputs'], skip=name)
+    drop_manifest(sources, root, mpath, outputs(artifacts, name))
     if rejected:
         raise Invalid(f'{name}: inputs contain rejected entries {rejected}')
     return {'sources': sources, 'uncovered': uncovered(name, a['inputs'], all_files)}
@@ -748,12 +770,14 @@ def check(root, mpath, partial=False):
     m = validate_manifest(load_json(mpath))
     missing = [] if partial else sorted(set(ARTIFACTS) - set(m['artifacts']))
     all_inputs = sorted({p for a in m['artifacts'].values() for p in a['inputs']} | {'.'})
-    files, rejected = collect(root, all_inputs)
-    drop_manifest(files, root, mpath, m['artifacts'])
+    files, rejected = collect(root, [p for p in all_inputs if p not in policy_files(m['artifacts'])])
+    add_policies(files, root, m['artifacts'], all_inputs)
+    drop_manifest(files, root, mpath, outputs(m['artifacts']))
     report = {}
     union = {k: set() for k in ('modified', 'added', 'deleted', 'renamed')}
     for name, a in sorted(m['artifacts'].items()):
-        current = {k: v for k, v in files.items() if any(matches(k, p) for p in a['inputs'])}
+        current = {k: v for k, v in files.items() if any(matches(k, p) for p in a['inputs'])
+                   and os.path.normcase(k) != os.path.normcase(name)}  # never its own source
         fp, reasons, changes, new_unc = a['fingerprint'], [], None, []
         f = artifact_file(root, name)
         if fp is None:
@@ -767,7 +791,8 @@ def check(root, mpath, partial=False):
                 reasons.append('sources_changed')
                 for k, v in changes.items():
                     union[k].update((x['from'], x['to']) if k == 'renamed' else x for x in v)
-            new_unc = sorted(set(uncovered(name, a['inputs'], files)) - set(fp.get('uncovered', [])))
+            scanned = {k: v for k, v in files.items() if k not in policy_files(m['artifacts'])}  # as capture sees it
+            new_unc = sorted(set(uncovered(name, a['inputs'], scanned)) - set(fp.get('uncovered', [])))
             if new_unc:
                 reasons.append('new_relevant_sources')
             if name in WHOLE_REPO and '.' not in a['inputs'] and ('uncovered' not in fp or 'inputs' not in fp):
@@ -883,6 +908,11 @@ def validate_handoff(h, path=None):
         raise Invalid('handoff scope.approved_paths must not be empty')
     for p in scope['approved_paths']:
         check_rel(p, allow_glob=True, allow_root=True)
+        parts = literal_base(p).split('/')
+        prefixes = ['/'.join(parts[:i + 1]) for i in range(len(parts))]
+        why = next(filter(None, (excluded(q.lower() if os.path.normcase('A') == 'a' else q) for q in prefixes)), None)
+        if why:
+            raise Invalid(f'scope entry {p} is excluded ({why}) and not fingerprinted; remove it from approved_paths')
     fp_paths = h['fingerprint']['paths']
     gaps = uncovered_scope(scope['approved_paths'], fp_paths)
     if gaps:
