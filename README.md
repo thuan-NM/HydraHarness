@@ -149,6 +149,8 @@ Generated context lives in `.agents/context/` (`architecture.md`, `codebase-map.
 ```bash
 python3 .agents/scripts/context.py discover --root .
 python3 .agents/scripts/context.py init --root .            # seeds .agents/context/manifest.json
+python3 .agents/scripts/context.py capture --root . --artifact .agents/PROJECT.md --out .agent-runs/demo/project.json
+python3 .agents/scripts/context.py stamp --root . --artifact .agents/PROJECT.md --capture .agent-runs/demo/project.json  # after filling its TBD fields
 python3 .agents/scripts/context.py capture --root . --all --out .agent-runs/demo/capture.json   # before reading sources
 python3 .agents/scripts/context.py stamp --root . --all --capture .agent-runs/demo/capture.json  # after writing; else --artifact <path>
 python3 .agents/scripts/context.py check --root .           # 0 fresh, 1 stale or incomplete, 2 invalid/missing
@@ -233,6 +235,7 @@ payload/                      everything copied into a project
 - On Windows without symlink privilege, `test_symlink` is reported as skipped; mocked symlink and real junction tests keep the rejection covered there, and CI runners execute the real symlink test.
 - A pass claim is checked against the gate fingerprint's paths only; gate dependencies outside those paths (shared configuration, other test directories) are not detected unless included with `--paths`.
 - Name-based discovery recognizes common build, CI and specification files only; unusual build inputs (for example `cmake/toolchain.cmake`) need to be added to `verification.md`'s inputs by hand.
+- PROJECT.md invalidates only artifacts whose inputs declare it (all generated artifacts from `init`, but not a manifest created before this change until PROJECT.md is added to its inputs or `.` covers it). Approved handoff scope is checked by its literal base only: a glob like `src/**/*.pem` that matches only excluded files is accepted but never fingerprinted. User-owned files inside `.agents/context` are tracked only when an input names or covers them (`.`), are not reported as uncovered, and `affected` still lists them as excluded. Create the `.agent-runs/<run-id>` directory before `capture --out` writes into it.
 - A literal input whose parent directory cannot be read is treated as absent; scans report unreadable directories they reach, but not ones hidden behind a denied lookup.
 - No `lardva` CLI or package exists yet; installation is `install.py` from a clone. A CLI and package distribution are possible future work, not available functionality.
 - The bundled tests do not prove that a Claude-Codex workflow has run end to end.
