@@ -30,15 +30,16 @@ Principles: context-aware, spec-driven, evidence-driven, provider-agnostic by de
 | Evidence validator | `evidence.py`: SHA-256 snapshots, exact-line citation checks, findings/rulings schema validation | deterministic utility |
 | Context utility | `context.py`: repository discovery, fingerprints, context freshness, affected-artifact mapping, handoff staleness | deterministic utility |
 | Templates | SRS, SAD, SDD, ADR, tasks, briefs, handoffs, telemetry, prompts | documents |
-| Installer | `install.py`: dry-run by default, never overwrites, no dependencies | deterministic utility |
+| `lardva` CLI | `init`, `update`, `uninstall`, `status`, `doctor`, `recover`: ownership-tracked lifecycle with conflict reports and interruption recovery | deterministic utility |
+| Legacy installer | `install.py`: dry-run by default, never overwrites, no dependencies | deterministic utility |
 
-Instruction-level guidance shapes what the model is asked to do; it does not guarantee compliance. Only the Python utilities and installer behave deterministically.
+Instruction-level guidance shapes what the model is asked to do; it does not guarantee compliance. Only the Python utilities, the `lardva` CLI and the installer behave deterministically.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    I[install.py] -->|copies payload, never overwrites| P[Your repository]
+    I["lardva init (or install.py)"] -->|copies payload, never overwrites| P[Your repository]
     P --> A[AGENTS.md / CLAUDE.md]
     A --> S[".agents/skills/*"]
     S --> C[".agents/scripts/context.py"]
@@ -57,24 +58,53 @@ flowchart LR
 
 ## Quick start
 
-Requires Python 3.11+ and Git. Use `python` instead of `python3` on Windows.
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/). Use `python` instead of `python3` on Windows.
 
 ```bash
-git clone https://github.com/thuan-NM/lardva.git
-cd lardva
-python3 install.py /path/to/your-project            # dry run: reports what would be written
-python3 install.py /path/to/your-project --apply    # install
+uv tool install git+https://github.com/thuan-NM/Lardva.git@v2.0.0   # or: pipx install git+https://github.com/thuan-NM/Lardva.git@v2.0.0
+cd /path/to/your-project
+lardva init --dry-run    # shows what would be written; writes nothing
+lardva init
+lardva doctor
 ```
 
-Then restart Claude Code or Codex in the project and ask:
+Pin a tag (`@vX.Y.Z`) or a commit for reproducible installs. Then restart Claude Code or Codex in the project and ask:
 
 ```text
 Read AGENTS.md. Use context-sync on this repository; do not modify source or specs; report readiness and open decisions.
 ```
 
-The canonical repository is moving to `github.com/thuan-NM/lardva`. Until that rename is completed, clone `https://github.com/thuan-NM/HydraHarness.git` instead.
-
 ## Installation
+
+### `lardva` CLI (recommended)
+
+| Command | What it does |
+|---|---|
+| `lardva init [PATH] [--dry-run] [--adopt] [--keep PATH]` | Installs every payload file, seeds `.agents/PROJECT.md`, writes the install record `.agents/lardva.json` and appends `/.agent-runs/` to `.gitignore`. Any conflict aborts before anything is written. |
+| `lardva status [PATH]` | Reports each recorded file as `clean`, `modified`, `missing`, `kept` or `unknown`. |
+| `lardva update [PATH] [--dry-run] [--keep PATH] [--trust-record CODE]` | Replaces or deletes only unmodified Lardva files and adds new ones. Any conflict aborts the whole update. |
+| `lardva uninstall [PATH] [--dry-run] [--trust-record CODE]` | Deletes unmodified Lardva files and the record; keeps everything else. |
+| `lardva recover [PATH] [--dry-run]` | Finishes an interrupted `init`, `update` or `uninstall` conservatively. |
+| `lardva doctor [PATH]` | Read-only diagnostics; executes nothing. |
+
+Every command accepts `--json` and prints exactly one JSON object.
+
+- **Ownership.** The committed record `.agents/lardva.json` lists each path as `managed` (Lardva's bytes), `user-config` (`.agents/PROJECT.md`) or `external` (kept with `--keep`). Lardva replaces or deletes a file only when it is `managed`, unmodified since Lardva wrote it, and the record is confirmed on this machine. `PROJECT.md`, kept files, `.agents/context/**` and `.agent-runs/**` are never written.
+- **Confirmation.** A record from a clone or a pull is a claim. Before the first replace or delete on this machine, Lardva lists the actions, prints a confirmation code and asks you to re-run with `--trust-record <code>`. Adds need no confirmation. Confirmation is stored outside the project.
+- **Conflicts.** A modified Lardva file, or an unrecorded file at a new Lardva path, stops `update`. Restore the recorded content (for example with `git checkout`), delete an unowned file, or release the path for good with `--keep PATH`.
+- **Recovery, not rollback.** If a command is interrupted, `lardva recover` restores replaced and deleted files that it can prove it changed. It never deletes a file and never overwrites a later change; anything ambiguous, including every added file, is kept and reported with a manual step. There is no rollback of a completed operation; use git.
+- **Existing installs.** A project installed by `install.py` has no record. Run `lardva init --adopt` once: it records files whose content matches a known Lardva release as `managed` and rewrites nothing.
+- **Uninstall** leaves `PROJECT.md`, kept and modified files, empty directories and the `.gitignore` line in place.
+
+Exit codes: `0` success; `1` needs attention (conflicts, confirmation required, modified/missing/unknown files, preserved recovery targets, warnings); `2` usage error, invalid record or unreadable journal; `3` record from a newer schema or a newer `lardva` (upgrade the tool); `4` another `lardva` is running, or an interrupted transaction needs `lardva recover`.
+
+### `install.py` (from a clone, unchanged)
+
+```bash
+git clone https://github.com/thuan-NM/Lardva.git
+python3 Lardva/install.py /path/to/your-project            # dry run: reports what would be written
+python3 Lardva/install.py /path/to/your-project --apply    # install
+```
 
 `install.py` copies everything under `payload/` into the target directory:
 
@@ -83,9 +113,9 @@ The canonical repository is moving to `github.com/thuan-NM/lardva`. Until that r
 - Identical files are skipped, so re-running is idempotent.
 - Refuses symlinked targets and non-directory parents.
 - Appends `/.agent-runs/` to `.gitignore` once.
-- Installs no dependencies, calls no provider, changes no global configuration.
+- Installs no dependencies, calls no provider, changes no global configuration, and writes no install record. Use `lardva init --adopt` to manage such an install with the CLI.
 
-The target can be new (greenfield) or existing (brownfield). If you copy files by hand, include the dot-directories and the `.gitignore` line. Upgrading an earlier install reports conflicts for files that changed upstream; merge them like any other conflict.
+The target can be new (greenfield) or existing (brownfield). If you copy files by hand, include the dot-directories and the `.gitignore` line.
 
 After installing, fill in or confirm `.agents/PROJECT.md`: provider permissions, protected tests, data classification and budget are always yours to set. Do not run unattended until budget, scope and permissions are defined.
 
@@ -199,9 +229,12 @@ python3 -B -m unittest discover -s tests -v
 ## Repository structure
 
 ```text
-install.py                    installer (dry run by default)
+pyproject.toml                package metadata (hatchling; `lardva` console script)
+src/lardva/                   CLI, engine, doctor and payload history (stdlib only)
+scripts/                      maintainer tools: history snapshots, wheel smoke test (not packaged)
+install.py                    legacy installer (dry run by default)
 assets/                       logo
-tests/                        installer and branding tests (not installed)
+tests/                        installer, CLI and branding tests (not installed)
 payload/                      everything copied into a project
 ├── AGENTS.md                 engineering contract for all providers
 ├── CLAUDE.md                 Claude Code entry point
@@ -237,7 +270,9 @@ payload/                      everything copied into a project
 - Name-based discovery recognizes common build, CI and specification files only; unusual build inputs (for example `cmake/toolchain.cmake`) need to be added to `verification.md`'s inputs by hand.
 - PROJECT.md invalidates only artifacts whose inputs declare it (all generated artifacts from `init`, but not a manifest created before this change until PROJECT.md is added to its inputs or `.` covers it). Approved handoff scope is checked by its literal base only: a glob like `src/**/*.pem` that matches only excluded files is accepted but never fingerprinted. User-owned files inside `.agents/context` are tracked only when an input names or covers them (`.`), are not reported as uncovered, and `affected` still lists them as excluded. Create the `.agent-runs/<run-id>` directory before `capture --out` writes into it.
 - A literal input whose parent directory cannot be read is treated as absent; scans report unreadable directories they reach, but not ones hidden behind a denied lookup.
-- No `lardva` CLI or package exists yet; installation is `install.py` from a clone. A CLI and package distribution are possible future work, not available functionality.
+- `lardva` is installed from a git tag; it is not published to PyPI. It has no rollback of completed operations, never removes directories or the `.gitignore` line, and recovery can leave added files for you to delete or adopt.
+- `lardva` assumes a single writer and a trusted local workspace: it does not detect another program writing between its last check and its write, does not defend against someone who controls your filesystem, and offers best-effort recovery after power loss. Safe file creation needs hard-link support from the project's filesystem; without it, commands stop before overwriting anything.
+- Line-ending-only changes count as unmodified for `lardva update`, which then writes LF.
 - The bundled tests do not prove that a Claude-Codex workflow has run end to end.
 
 ## Contributing
@@ -250,7 +285,7 @@ Lardva is a blend of *Lard* and *Larva*, inspired by two affectionate nicknames.
 
 ## License and acknowledgments
 
-No license file has been published yet. Until the owner adds one, default copyright applies and reuse rights are not granted.
+Lardva is released under the [MIT License](LICENSE).
 
 Lardva synthesizes and rewrites engineering principles from harnesses its author has used; it contains no third-party source code or business documents. Optional tools referenced in the documentation ([RTK](https://github.com/rtk-ai/rtk), [Caveman](https://github.com/JuliusBrussee/caveman), [Ponytail](https://github.com/DietrichGebert/ponytail), [GitNexus](https://github.com/abhigyanpatwari/GitNexus)) are separate projects under their own licenses and are not bundled.
 

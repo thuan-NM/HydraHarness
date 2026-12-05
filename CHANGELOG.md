@@ -1,10 +1,14 @@
 # Changelog
 
-All notable changes to this project are recorded here. Versions are not yet published as releases or tags.
+All notable changes to this project are recorded here. Only `v1.0` has been tagged so far. `2.0.0` is the first packaged release; it is not tagged yet.
 
-## [Unreleased]
+## [2.0.0] - unreleased
 
 ### Breaking
+- New install lifecycle: the `lardva` command (`init`, `update`, `uninstall`, `status`, `doctor`, `recover`) and a committed install record `.agents/lardva.json`. Projects installed with `install.py` have no record; run `lardva init --adopt` once to manage them with the CLI.
+- Destructive `update` and `uninstall` on a record that is not confirmed on this machine (a fresh clone, or a record changed by a pull) stop and ask for `--trust-record <code>`.
+- `update` treats any modified Lardva file as a conflict, including one whose content already equals the new release.
+- No rollback of completed operations. Uninstall keeps the `.gitignore` line and empty directories.
 - `context.py stamp` now requires `--capture` from the new `context.py capture` command, taken before generation.
 - `context.py check` exits 1 when a standard artifact is missing from the manifest; use `--allow-partial` for scoped manifests.
 - `handoff-check` enforces the full handoff contract and reports pass results as per-claim `claims` instead of `recorded_pass_claims`; verification entries use `gate_fingerprint`.
@@ -25,6 +29,10 @@ All notable changes to this project are recorded here. Versions are not yet publ
 - The installer now explains `--apply` and the `project` argument in `--help`, and prefixes console output with `Lardva:`.
 
 ### Added
+- Python packaging (`pyproject.toml`, hatchling) with the payload bundled in the wheel; install with `uv tool install git+https://github.com/thuan-NM/Lardva.git@v2.0.0` or `pipx install ...`.
+- `lardva` CLI with ownership tracking, conflict reports, per-machine confirmation, interruption recovery, `--dry-run` and `--json`.
+- MIT `LICENSE`; `.gitattributes` keeps payload files LF.
+- CI on Ubuntu, Windows and macOS with a packaging job that installs the built wheel with uv and pipx.
 - Project context management: the `context-sync`, `context-refresh`, `spec-reconciliation` and `session-handoff` skills (21 skills in total) and the deterministic `.agents/scripts/context.py` utility.
 - `CONTRIBUTING.md`, `SECURITY.md`, a pull request template and a GitHub Actions test workflow.
 
