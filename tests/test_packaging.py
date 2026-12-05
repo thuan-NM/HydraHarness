@@ -53,6 +53,14 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue({'legacy-v1.0', 'legacy-ec78356', 'legacy-df18a71'} <= set(hist['snapshots']))
         self.assertEqual(len(hist['snapshots']['legacy-v1.0']), 58)
 
+    def test_release_snapshot_matches_payload_when_present(self):
+        # The release commit adds the snapshot for __version__ (RELEASE-CHECKLIST); once present it must
+        # equal payload/, the same contract as `scripts/gen_history.py --check`.
+        snap = json.loads((SRC / 'lardva/history.json').read_text())['snapshots'].get(__version__)
+        if snap is None:
+            self.skipTest(f'no {__version__} snapshot before the release commit')
+        self.assertEqual(snap, {p: engine.text_hash((PAYLOAD / p).read_bytes()) for p in payload_paths()})
+
     def test_version_command(self):
         r = subprocess.run([sys.executable, '-B', '-m', 'lardva', '--version'], capture_output=True, text=True,
                            env={'PYTHONPATH': str(SRC), 'SYSTEMROOT': __import__('os').environ.get('SYSTEMROOT', '')})

@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to this project are recorded here. Only `v1.0` has been tagged so far. `2.0.0` is the first packaged release; it is not tagged yet.
+All notable changes to this project are recorded here. `2.0.0` is the first packaged release.
 
-## [2.0.0] - unreleased
+## [2.0.0] - 2026-12-05
 
 ### Breaking
 - New install lifecycle: the `lardva` command (`init`, `update`, `uninstall`, `status`, `doctor`, `recover`) and a committed install record `.agents/lardva.json`. Projects installed with `install.py` have no record; run `lardva init --adopt` once to manage them with the CLI.
