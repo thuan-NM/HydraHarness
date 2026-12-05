@@ -54,12 +54,12 @@ class InProcessUndoTests(Base):
     def test_undo_failure_leaves_journal_then_recover(self):  # row 3
         real_replace, calls = engine.replace_file, [0]
 
-        def flaky(path, data):
+        def flaky(path, data, guard=None):
             if 'lardva' not in path and '.agent-runs' not in path and 'state' not in path:
                 calls[0] += 1
                 if calls[0] == 2:  # first write of the undo
                     raise OSError(errno.EIO, 'undo write failed')
-            return real_replace(path, data)
+            return real_replace(path, data, guard=guard)
         with mock.patch.object(engine, '_apply_entry', self.failing_apply(3)), \
                 mock.patch.object(engine, 'replace_file', flaky):
             code, err, _ = self.run_cmd(self.ctx(V2, version='1.1.0'), 'update')
