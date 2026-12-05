@@ -5,8 +5,12 @@ Checks citations, not semantic truth. Run only in a sanitized workspace.
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path, PurePosixPath
+
+
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # Windows junction; Path.is_junction needs Python 3.12
 
 
 def digest(data):
@@ -23,13 +27,15 @@ def safe_path(root, name):
     p = PurePosixPath(name)
     if p.is_absolute() or '..' in p.parts or name != p.as_posix() or name == '.':
         raise ValueError('unsafe or noncanonical path')
-    if any(part in {'.git', '.agent-runs'} or part.startswith('.env') or part in {'node_modules', '.venv'} for part in p.parts):
+    if any(part.lower() in {'.git', '.agent-runs', 'node_modules', '.venv'} or part.lower().startswith('.env') for part in p.parts):
         raise ValueError('excluded sensitive or generated path')
     target = root
     for part in p.parts:
         target = target / part
         if target.is_symlink():
             raise ValueError('symlinks are not accepted')
+        if os.path.lexists(target) and getattr(os.lstat(target), 'st_reparse_tag', 0) == IO_REPARSE_TAG_MOUNT_POINT:
+            raise ValueError('junctions are not accepted')
     if not target.resolve().is_relative_to(root):
         raise ValueError('path escapes root')
     return target
