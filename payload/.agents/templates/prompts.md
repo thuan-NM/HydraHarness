@@ -11,7 +11,7 @@ Review [range/paths] full, read-only. I authorize [providers] on this sanitized 
 ## Context
 Read AGENTS.md. Use context-sync: discover this repository, generate .agents/context with VERIFIED/INFERRED/UNKNOWN sources, stamp the manifest and report readiness. Do not modify source or specs.
 
-Use context-refresh: run context.py check, refresh only stale artifacts, stamp them, report.
+Use context-refresh: run context.py check, capture and refresh only stale artifacts, stamp them with the capture, report.
 
 Use session-handoff SAVE for run [id] before stopping. / Use session-handoff RESUME from .agent-runs/[id]/handoff.json; reject stale or incompatible state.
 

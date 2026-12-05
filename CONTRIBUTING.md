@@ -31,4 +31,4 @@ Report the actual results in your pull request, including skipped or failing tes
 
 - One logical change per pull request; no unrelated refactoring.
 - Never commit secrets, credentials, customer data or proprietary code.
-- By submitting a contribution you confirm you have the right to submit it. The project license has not been published yet; see the README.
+- By submitting a contribution you confirm you have the right to submit it. Contributions are licensed under the project's [MIT License](LICENSE).
