@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to this project are recorded here. Only `v1.0` has been tagged so far. `2.0.0` is the first packaged release; it is not tagged yet.
+All notable changes to this project are recorded here. `2.0.0` is the first packaged release.
 
-## [2.0.0] - unreleased
+## [2.0.0] - 2026-12-05
 
 ### Breaking
 - New install lifecycle: the `lardva` command (`init`, `update`, `uninstall`, `status`, `doctor`, `recover`) and a committed install record `.agents/lardva.json`. Projects installed with `install.py` have no record; run `lardva init --adopt` once to manage them with the CLI.
@@ -29,7 +29,7 @@ All notable changes to this project are recorded here. Only `v1.0` has been tagg
 - The installer now explains `--apply` and the `project` argument in `--help`, and prefixes console output with `Lardva:`.
 
 ### Added
-- Python packaging (`pyproject.toml`, hatchling) with the payload bundled in the wheel; install with `uv tool install git+https://github.com/thuan-NM/Lardva.git@<tag-or-commit>` or `pipx install ...` (the `v2.0.0` tag is created at release).
+- Python packaging (`pyproject.toml`, hatchling) with the payload bundled in the wheel; install with `uv tool install git+https://github.com/thuan-NM/Lardva.git@v2.0.0` or `pipx install ...`.
 - `lardva` CLI with ownership tracking, conflict reports, per-machine confirmation, interruption recovery, `--dry-run` and `--json`.
 - MIT `LICENSE`; `.gitattributes` keeps payload files LF.
 - CI on Ubuntu, Windows and macOS with a packaging job that installs the built wheel with uv and pipx.
