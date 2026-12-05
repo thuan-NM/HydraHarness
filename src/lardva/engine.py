@@ -157,9 +157,10 @@ def _fsync_dir(path):
             os.close(fd)
 
 
-def _retry(fn, *args):
+def _retry(fn, *args, guard=None):
     """Windows: retry a transient PermissionError, such as a sync client or scanner briefly holding a file.
-    The operation either happens once or not at all, so retrying never changes what is written."""
+    The operation either happens once or not at all. `guard` re-checks the target before every retry and
+    raises Changed if it no longer matches, so a retry never acts on a file that changed meanwhile."""
     for delay in (0.05, 0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5):
         try:
             return fn(*args)
@@ -167,7 +168,19 @@ def _retry(fn, *args):
             if os.name != 'nt':
                 raise
             time.sleep(delay)
+            if guard:
+                guard()
     return fn(*args)
+
+
+def target_guard(ctx, rel, expected):
+    """A guard: rel must still pass §3.3 and have raw hash `expected` (None = absent)."""
+    def check():
+        why = disk_check(ctx.root, rel)
+        cur = read_file(ctx.root, rel) if why is None else None
+        if why or (raw_hash(cur) if cur is not None else None) != expected:
+            raise Changed(f'{rel}: changed while retrying; left as is')
+    return check
 
 
 def _temp_beside(path, data):
@@ -198,10 +211,10 @@ def safe_publish(path, data):
     _fsync_dir(os.path.dirname(path))
 
 
-def replace_file(path, data):
+def replace_file(path, data, guard=None):
     tmp = _temp_beside(path, data)
     try:
-        _retry(os.replace, tmp, path)
+        _retry(os.replace, tmp, path, guard=guard)
     except BaseException:
         _retry(os.unlink, tmp)
         raise
@@ -661,7 +674,10 @@ def validate_journal(data, ctx):
 
 def journal_status(ctx):
     """None, or (journal, raw bytes, verified) for an existing journal. Raises invalid_journal."""
-    if disk_check(ctx.root, JOURNAL) is not None:
+    why = disk_check(ctx.root, JOURNAL)
+    if why is not None:
+        if os.path.lexists(_abs(ctx.root, JOURNAL)) or 'link' in why:
+            raise LardvaError(1, 'blocked', f'{JOURNAL}: {why}; inspect and remove it by hand; nothing written')
         return None
     data = read_file(ctx.root, JOURNAL)
     if data is None:
@@ -732,7 +748,7 @@ def undo(ctx, j, st, dry=False):
         return None
 
     reasons = {i: invalid(i, e) for i, e in enumerate(entries)}
-    decisions = []
+    decisions, failed = [], []
     for i in range(last, -1, -1):
         e = entries[i]
         p, cur = e['path'], None
@@ -745,19 +761,33 @@ def undo(ctx, j, st, dry=False):
         elif reasons[i] is None and i < done and e['op'] == 'replace' and h == e['after']:
             decision.update(action='replace', reason='restored from backup')
             if not dry:
-                replace_file(_abs(ctx.root, p), read_file(ctx.root, f'{BACKUP}/{i}'))
+                try:
+                    replace_file(_abs(ctx.root, p), read_file(ctx.root, f'{BACKUP}/{i}'),
+                                 guard=target_guard(ctx, p, e['after']))
+                except (OSError, Changed) as exc:
+                    failed.append(p)
+                    decision.update(action='preserve', reason=f'restore failed ({exc}); fix the cause and re-run lardva recover',
+                                    expected=e['after'])
         elif reasons[i] is None and i < done and e['op'] == 'delete' and cur is None:
             decision.update(action='add', reason='restored from backup')
             if not dry:
                 target = _abs(ctx.root, p)
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                safe_publish(target, read_file(ctx.root, f'{BACKUP}/{i}'))
+                try:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    safe_publish(target, read_file(ctx.root, f'{BACKUP}/{i}'))
+                except (OSError, Changed) as exc:
+                    failed.append(p)
+                    decision.update(action='preserve', reason=f'restore failed ({exc}); fix the cause and re-run lardva recover',
+                                    expected=None)
         else:
             why = reasons[i] or ('added by the interrupted transaction' if e['op'] == 'add' and cur is not None
                                  else 'not provably restorable' if i >= done else 'changed after the transaction')
             decision.update(action='preserve', reason=f'{why}; {_manual_step(e)}',
                             expected=e['before'] if p == RECORD else e['after'])
         decisions.append(decision)
+    if failed:  # keep the journal, backups and txn so that lardva recover can finish later (idempotent)
+        raise LardvaError(4, 'interrupted', f'could not restore {", ".join(failed)}; fix the cause and re-run lardva recover',
+                          decisions)
     if not dry:
         finish_journal(ctx, len(entries))
         st['txn'] = None
@@ -795,9 +825,9 @@ def _apply_entry(ctx, e):
     elif cur is None or raw_hash(cur) != e['before']:
         raise Changed(f'{p}: changed during apply')
     elif e['op'] == 'replace':
-        replace_file(target, e['data'])
+        replace_file(target, e['data'], guard=target_guard(ctx, p, e['before']))
     else:
-        _retry(os.unlink, target)
+        _retry(os.unlink, target, guard=target_guard(ctx, p, e['before']))
 
 
 def execute(ctx, plan, replan, set_record):
@@ -863,6 +893,8 @@ def execute(ctx, plan, replan, set_record):
         except (OSError, Changed) as exc:
             try:
                 decisions = undo(ctx, j, st)
+            except LardvaError as exc2:
+                raise LardvaError(4, 'interrupted', f'{exc}; undo incomplete: {exc2.message}', exc2.result)
             except OSError as exc2:
                 raise LardvaError(4, 'interrupted', f'{exc}; undo also failed ({exc2}); run lardva recover')
             raise LardvaError(1, 'changed', f'{exc}; changes undone', decisions)

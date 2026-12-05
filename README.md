@@ -61,14 +61,14 @@ flowchart LR
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/). Use `python` instead of `python3` on Windows.
 
 ```bash
-uv tool install git+https://github.com/thuan-NM/Lardva.git@v2.0.0   # or: pipx install git+https://github.com/thuan-NM/Lardva.git@v2.0.0
+uv tool install git+https://github.com/thuan-NM/Lardva.git@<commit>   # or: pipx install git+https://github.com/thuan-NM/Lardva.git@<commit>
 cd /path/to/your-project
 lardva init --dry-run    # shows what would be written; writes nothing
 lardva init
 lardva doctor
 ```
 
-Pin a tag (`@vX.Y.Z`) or a commit for reproducible installs. Then restart Claude Code or Codex in the project and ask:
+`2.0.0` is not tagged yet: until the `v2.0.0` release exists, pin a commit SHA from `main` in place of `<commit>`. After the release, pin the tag (`@v2.0.0`) instead. Either way the install is reproducible. Then restart Claude Code or Codex in the project and ask:
 
 ```text
 Read AGENTS.md. Use context-sync on this repository; do not modify source or specs; report readiness and open decisions.

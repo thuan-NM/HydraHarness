@@ -158,7 +158,7 @@ def run_mutating(args, ctx):
     try:
         engine.execute(ctx, plan, replan, set_record)
     except LardvaError as e:
-        if e.code == 'changed' and isinstance(e.result, list):
+        if isinstance(e.result, list):
             e.result = {**result, 'actions': _decisions_actions(e.result)}
         raise
     result['summary'] = f'{cmd} complete'
@@ -190,7 +190,12 @@ def run_recover(args, ctx):
                               'journal not verified by this machine\'s state; nothing written. Inspect the listed files, '
                               f'restore any by hand if needed, then delete {engine.JOURNAL}',
                               {**_empty_result(ctx), 'actions': actions})
-        decisions = engine.undo(ctx, j, st, dry=args.dry_run)
+        try:
+            decisions = engine.undo(ctx, j, st, dry=args.dry_run)
+        except LardvaError as e:
+            if isinstance(e.result, list):
+                e.result = {**_empty_result(ctx), 'actions': _decisions_actions(e.result)}
+            raise
         result = {**_empty_result(ctx), 'actions': _decisions_actions(decisions),
                   'summary': 'dry run; nothing written' if args.dry_run else 'recovery complete'}
         if any(d['action'] == 'preserve' for d in decisions):
